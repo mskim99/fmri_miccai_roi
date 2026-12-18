@@ -1,0 +1,3 @@
+# Extra packages for projecting a CIFTI atlas. Install requirements.txt first.
+nibabel>=5.0
+scipy>=1.10

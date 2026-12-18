@@ -1,0 +1,64 @@
+"""Shared run metadata, content hashes and atomic JSON exports."""
+
+import hashlib
+import json
+import os
+import time
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+
+def write_report(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(
+        json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False, default=str) + "\n",
+        encoding="utf-8",
+    )
+    tmp.replace(path)
+
+
+def fingerprint(files):
+    """Hash selected inputs in order without holding a dataset in memory."""
+    digest = hashlib.sha256()
+    for path in files:
+        digest.update(path.name.encode())
+        digest.update(path.stat().st_size.to_bytes(8, "little"))
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+    return digest.hexdigest()
+
+
+def record_run(root, settings):
+    """Allow interrupted runs to resume only when their inputs still match."""
+    path = root / "manifest.json"
+    if path.is_file():
+        if json.loads(path.read_text(encoding="utf-8")) != json.loads(
+            json.dumps(settings, default=str)
+        ):
+            raise ValueError(
+                f"Changed inputs for {root}. Choose a different --out to keep prior results."
+            )
+    elif root.exists() and any(root.iterdir()):
+        raise FileExistsError(f"Missing manifest in populated {root}. Choose a new --out.")
+    else:
+        write_report(path, settings)
+
+
+def log_line(message, *, stream=None):
+    """Line-based output works in terminals, PyCharm and redirected jobs."""
+    line = f"[{time.strftime('%H:%M:%S')}] {message}"
+    print(line, flush=True)
+    if stream is not None:
+        print(line, file=stream, flush=True)
+
+
+def save_torch(payload, destination):
+    """Publish a checkpoint atomically without importing any training stage."""
+    import torch
+
+    with TemporaryDirectory(dir=destination.parent, prefix=".ckpt-") as folder:
+        temp = Path(folder) / destination.name
+        torch.save(payload, temp)
+        temp.replace(destination)

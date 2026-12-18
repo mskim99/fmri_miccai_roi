@@ -1,0 +1,63 @@
+# 독립 파이프라인. 경로와 피험자 목록은 실제 서버에 맞게 설정합니다.
+# python prism.py --config g33_v4_a12.yaml g33-v4-a12 --subs sub-0001,sub-0006,sub-0007
+paths:
+  workspace: ~/fmri_prism_work
+  data: ${paths.workspace}/fMRI-Shape
+  targets: ${paths.workspace}/shape_targets
+  gt_views: ${paths.targets}/frames
+  gt_mesh: ${paths.workspace}/ShapeNetCore
+  outputs: ${paths.workspace}/outputs
+  default_encoder: ${paths.workspace}/weights/ukb_encoder.pt
+
+g33:
+  mode: roi                   # 기본 G33은 6개 ROI별 Bank와 피험자 간 비교를 사용
+  encoder: null               # 피험자별 예시 /data/weights/sub{number}_encoder.pt
+  atlas_dir: null             # 정합된 <subject>.npz. train 참조만으로 soft mask 생성
+  roi_masks: null             # 또는 기존 soft mask 폴더. 두 경로가 null이면 <paths.outputs>/roi_masks
+  mask_tau: 1.0
+  peers: []                   # 추가로 Bank만 구성할 피험자. 기본은 --subs 전체
+  dino: ${paths.targets}/dino  # ROI 모드의 V4 학습용 토큰
+  # 과거 v9 비교 실험 설정
+  neighbors: 8
+  temperature: 0.07
+  model: null
+  tokens_root: null
+
+preprocessing:
+  dino_backend: trellis   # 또는 dinov2. V4에서 누락된 학습 분할 토큰만 준비
+
+trellis:
+  repo: null             # trellis/ 디렉터리가 있는 저장소 루트
+  python: null           # TRELLIS 가상환경의 Python. null이면 현재 Python
+  image_model: microsoft/TRELLIS-image-large
+  seed: 42
+
+v4:
+  subjects: [sub-0001, sub-0006, sub-0007]
+  out: ${paths.outputs}/g33_v4_a12_roi
+  decoder_width: 128
+  decoder_lr: 0.0003
+  sem_weight: 1.0
+  app_weight: 1.0
+  gpu: 0
+  voxels: ${paths.targets}/voxels
+  z: null             # 기존 학습용 형상 잠재값이 있으면 지정
+  g33_bs: 8
+  encz_bs: 8
+  steps: 4000
+  bs: 4
+  accum: 2
+  lr: 1.0e-5
+  rank: 64
+  alpha: 64.0
+  hold: 0.0           # 0.1로 설정하면 학습 UID 10%를 검증용으로 분리
+  save_every: 2000
+  log_every: 50
+
+a12:
+  iterations: 2
+  k_max: 3.0
+  percentile: 99.0
+  view: 0
+  stimulus_threshold: 235
+  alpha_threshold: 127

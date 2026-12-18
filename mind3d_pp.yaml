@@ -1,0 +1,236 @@
+# fMRI-Prism · ROI v10    |    prism.py와 같은 위치에서 사용
+# 확인: python prism.py --dry-run g33-v4-a12
+# 외부 작업 경로를 먼저 정하세요. ${...}는 다른 항목의 값을 따라갑니다.
+use_environment: false             # true일 때만 기존 DR, OUT, SUBS, BS, TPY 등 적용
+device: null                       # 학습·추론 장치. null은 자동, 예시 cuda:0 또는 cpu
+learning_rate: 0.0001              # 실제 PRISM 학습률
+
+paths:
+  workspace: /data/jionkim     # 소스 폴더 밖의 작업 경로
+  data: /data/jionkim/fMRI-Shape
+  targets: /data/jionkim/shape_targets
+  outputs: /data/jionkim/fmri_outputs/train_g33_v4_a12_shared_accum
+  luma: ${paths.workspace}/train200_renderL.json   # A-19에만 필요
+  names: null                      # 추론할 UID 목록 파일. null이면 전체
+
+  # 공통 .pt 파일 또는 피험자별 가중치 폴더 중 한 가지만 지정
+  encoder: null
+  encoders: null
+  default_encoder: /data/jionkim/ukb_encoder.pt
+  checkpoint: ${paths.outputs}/s3/model_final.pt
+  run: ${paths.outputs}/inference
+  prediction: null                 # 자동 결정. 기본값은 <run>/<subject>_keep
+  meshes: ${paths.prediction}/meshes
+  rendered: ${paths.prediction}/render
+  gt_mesh: /data/jionkim/ShapeNetCore
+  gt_views: ${paths.targets}/frames
+
+preprocessing:
+  dino_backend: trellis            # trellis 또는 dinov2
+  workers: 4                       # 1 이상
+  view: 0                          # DINO 입력 뷰 0~5
+  thr: 235                         # DINO 입력의 전경 판정 임계값
+  skip_dino: false                 # true이면 prep에서 CPU 전처리까지만 실행
+  dino_limit: 0                    # 0이면 모든 UID
+
+training:
+  # 피험자 1, 6, 7만 학습하는 예시 [sub-0001, sub-0006, sub-0007]
+  subjects: [sub-0001, sub-0002, sub-0003, sub-0005, sub-0006, sub-0007, sub-0008]
+  batch_size: null                 # 자동으로 피험자 수 × 2. 3명은 6, 7명은 14
+  workers: 4
+  seed: 1
+  warmup: 500
+  wd: 0.01
+  roi_masks: null                 # null은 v4. prepare_roi.py가 새 YAML에 경로를 기록합니다.
+  bank_c: 32
+  bank_lam: 0.9
+  lam_tok: 1.0
+  lam_proto: 1.0
+  lam_subj: 0.1
+  lam_app: 1.0
+  lam_bri: 0.06
+  print_every: 20
+  save_steps: []                   # 추가 저장 스텝. 예시 [100, 500]
+  app_tgt: null                    # 기존 외형 타깃을 읽을 때만 지정. 기본 targets/app_target.npz
+  bri_tgt: null                    # 기존 밝기 타깃을 읽을 때만 지정. 기본 targets/bri_target.npz
+  # val_every를 0으로 두면 학습 중 테스트 분할을 읽지 않습니다.
+  stages:
+    s3:
+      max_step: 20000
+      val_every: 1000
+      save_every: 2000            # S-3는 model_step<N>.pt 보관 및 model_latest.pt 갱신
+      resume: false                # true이면 해당 단계의 model_latest.pt로 재개
+    a19:
+      max_step: 5000
+      val_every: 500
+      save_every: 1000
+      resume: false
+      init_from: null              # 기본 s3/model_final.pt
+
+inference:
+  subject: sub-0001                # 체크포인트에 등록된 분기
+  batch_size: 8
+  split: test                      # train 또는 test
+  list_file: null                  # 별도 synset/uid 목록
+  fmri_sub: null                   # 전이 실험에서 읽을 실제 피험자
+  perceptive: keep                 # keep 또는 mean
+  film_off: false
+  save_tokens: true                # gen을 실행하려면 true
+  detail_scale: 0.5
+
+trellis:
+  image_model: /data/jionkim/TRELLIS/TRELLIS-image-large
+  text_model: /data/jionkim/TRELLIS/TRELLIS-text-base
+  repo: /home/jionkim/TRELLIS
+  python: /home/jionkim/miniconda3/envs/instantmesh/bin/python3.10
+  seed: 42
+  limit: 0                         # 생성할 물체 수. 0이면 전체
+  gen_names: null                  # 생성할 UID 목록
+  ss_ft: null                      # 선택적인 구조 모델 가중치
+  txt_ft: null                     # 일반 gen에 쓸 병합된 텍스트 SLat 가중치
+  app_seed: null                   # null이면 기존 gen의 난수 흐름 유지
+  simplify: 0.95                   # GLB 내보내기 설정
+  texture_size: 1024
+  save_occ: false
+  snap: []                         # 예시 [0, 90, 180, 270]
+  snap_el: 30
+  snap_r: 1.5
+  snap_fov: 56
+
+rendering:
+  res: 512
+  views: 6
+  elev: 30
+  yaw_views: 12
+
+evaluation:
+  all_metrics: true                # 2-way · 10-way · FPD · CD · EMD · LPIPS · PSNR · SSIM
+  method: null                     # Methods 열의 이름. null이면 components.npz 상위 폴더명
+  log_every: 1                     # 객체별 진행 로그. 0은 끄기
+  # all_metrics를 false로 변경하면 아래 개별 설정으로 평가
+  mesh: true                       # CD와 EMD (×100)
+  image: true                      # PSNR과 SSIM
+  samples: 2048
+  fpd_checkpoint: null             # 전체 평가 시 null이면 cls_model_39.pth를 Torch Hub에 자동 캐시
+  lpips: false
+  nway: false
+  trials: 100
+  seed: 42
+  device: cpu                      # 학습 장치와 독립적인 평가 장치
+  gpu: 0                           # 렌더 및 CUDA 평가에서 사용할 GPU 번호
+  color: false                     # 일반 score의 전경 색상 지표
+  color_bins: 16                   # Lab a*, b* 히스토그램의 각 축 구간 수
+
+# 별도 실행하는 TRELLIS 텍스트 SLat LoRA. PRISM 학습 단계와 독립적입니다.
+a11:
+  # python prism.py a11-prep --check-files 로 먼저 확인
+  # a11-prep은 paths.gt_mesh에서 필요한 메시를 읽어 a11.latents에 저장
+  prep:
+    blender: blender               # PATH에 없다면 Blender 실행 파일의 절대 경로
+    slat_encoder: null             # 기본 trellis.image_model/ckpts/slat_enc_swin8_B_64l8_fp16
+    views: 150                     # 객체당 렌더링할 시점 수
+    resolution: 512                # PNG 가로·세로 해상도
+    samples: 128                   # Blender Cycles의 픽셀당 샘플 수
+    batch_size: 8                  # DINOv2가 동시에 처리할 이미지 수
+    limit: 0                       # 0은 누락된 전체 객체, 1은 한 개만 생성
+  latents: ${paths.targets}/slat   # 정규화 전 <uid>.npz (coords, feats)
+  annotation: /data/jionkim/fMRI-Shape/annotations/core_train_list.txt
+  train_list: null                 # 직접 지정할 때는 두 파일 모두 UID 한 줄씩
+  val_list: null                   # 모두 null이면 학습 분할 내에서 범주별 분리
+  val_fraction: 0.1
+  out: ${paths.outputs}/a11_text
+  weights: ${a11.out}/ft_best.pt
+  rank: 64
+  alpha: 64.0
+  learning_rate: 1.0e-5
+  batch_size: 4                    # 메모리가 부족하면 1, accum 8로 조정
+  accum: 2
+  steps: 4000
+  val_every: 500
+  ema: 0.999
+  p_drop_txt: 0.1
+  grad_ckpt: true
+  seed: 1                          # 학습 및 자동 분할
+  results: ${paths.prediction}/a11
+  variants: [A, B, C]              # A 기본, B LoRA, C LoRA + 세밀함만
+  seeds: [42, 43, 44]
+  app_seeds: [101, 102, 103, 104]  # 외형 시드 예시. []이면 추가 실험 생략
+  structure_seed: 42               # 외형 실험에서만 고정할 구조 시드
+  beta: 0.6                        # A 및 B의 밝기 조향 강도
+  evaluate: true                   # 생성 후 렌더와 점수 계산
+
+# G33 ROI Bank → 피험자별 V4 두 분기와 LoRA → TRELLIS gen → A12
+g33:
+  mode: roi                   # 기본 G33은 6개 ROI별 Bank와 피험자 간 비교를 사용
+  encoder: null               # 피험자별 예시 /data/weights/sub{number}_encoder.pt
+  atlas_dir: null             # 정합된 <subject>.npz. train 참조만으로 soft mask 생성
+  roi_masks: null             # 또는 기존 soft mask 폴더. 두 경로가 null이면 <paths.outputs>/roi_masks
+  mask_tau: 1.0
+  peers: []                   # 추가로 Bank만 구성할 피험자. 기본은 --subs 전체
+  dino: ${paths.targets}/dino  # ROI 모드의 V4 학습용 토큰
+  # 과거 v9 비교 실험 설정
+  neighbors: 8
+  temperature: 0.07
+  model: null
+  tokens_root: null
+
+v4:
+  subjects: [sub-0001, sub-0006, sub-0007]
+  out: ${paths.outputs}/g33_v4_a12_roi
+  decoder_width: 128
+  decoder_lr: 0.0003
+  sem_weight: 1.0
+  app_weight: 1.0
+  voxels: ${paths.targets}/voxels  # 누락된 학습 복셀은 paths.gt_mesh에서 생성
+  z: null                          # 기존 V4 zgt 디렉터리를 지정하면 형상 인코딩 생략
+  slat_text: null                  # 선택 사항. 피험자별 경로에 {subject} 사용 가능
+  gpu: 0
+  g33_bs: 8
+  encz_bs: 8
+  steps: 4000
+  bs: 4
+  accum: 2
+  rank: 64                         # Q와 V에만 LoRA를 적용
+  alpha: 64.0
+  lr: 1.0e-5
+  tok_noise: 0.36
+  p_uncond: 0.1
+  seed: 1
+  hold: 0.0                        # 예시 0.1은 train UID 10%를 V4 검증에 사용
+  val_every: 250
+  log_every: 50
+  save_every: 2000                 # 0이어도 최종 스텝은 저장
+  grad_ckpt: true
+
+a12:
+  source_variant: C
+  seeds: ${a11.seeds}
+  results: ${paths.prediction}/a12
+  iterations: 2
+  k_max: 3.0
+  percentile: 99.0
+  view: 0
+  stimulus_threshold: 235
+  alpha_threshold: 127
+  eval_gpu: 1                      # A12 렌더 및 CUDA 평가. GPU 한 장이면 0
+  evaluate: true
+
+# 기존 MinD-3D++ 모델 설정. PRISM에서는 fmri_encoder_config를 사용합니다.
+model:
+  base_learning_rate: 1.0e-05
+  target: zero123plus.model.MVDiffusion
+  params:
+    drop_cond_prob: 0.1
+
+    stable_diffusion_config:
+      pretrained_model_name_or_path: sudo-ai/zero123plus-v1.2
+      custom_pipeline: src/zero123plus
+
+    fmri_encoder_config:
+      patch_size: 16
+      image_size: [256, 256]
+      embed_dim: 1024
+      num_heads: 16
+      drop_rate: 0.01
+      in_chans: 1
+      encoder_depth: 24
