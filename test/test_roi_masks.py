@@ -6,7 +6,14 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
-from train.roi_masks import ROI_NAMES, build_subject, fit_mask, load_masks, main, patch_mean
+from train.roi_masks import (
+    ROI_NAMES,
+    build_subject,
+    fit_mask,
+    load_masks,
+    main,
+    patch_mean,
+)
 
 
 class MaskTests(unittest.TestCase):

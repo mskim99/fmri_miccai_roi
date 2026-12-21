@@ -1,9 +1,9 @@
 """Project an HCP-MMP 1.0 group atlas onto MinD-3D's fMRI-Shape image grid.
 
-Use the original data_process folder, including vc_roi.npz, both cortex masks
-and both S1200 flat surfaces. This matches the geometry in nii2surf_dnv.py
-and h5tonpy.py. All subjects must use this same registered fs_LR 32k layout.
-The subject-specific functional adjustment is performed later by roi_masks.py.
+The bundled geometry/data_process folder provides both S1200 flat surfaces,
+cortex masks and vc_roi.npz. Supply your own HCP-MMP fs_LR 32k .dlabel.nii.
+Use this atlas only for subjects registered to this same fMRI-Shape layout.
+G33 then fits a separate soft mask for each subject using training scans.
 """
 
 from __future__ import annotations
@@ -175,13 +175,35 @@ def project(folder, dlabel):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--data-process", type=Path, required=True)
-    parser.add_argument("--dlabel", type=Path, required=True)
-    parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--subjects", nargs="+", required=True)
+    parser.add_argument(
+        "--data-process",
+        type=Path,
+        required=True,
+        help="Use geometry/data_process from this project",
+    )
+    parser.add_argument(
+        "--dlabel",
+        type=Path,
+        required=True,
+        help="CIFTI atlas with bilateral labels V1, V2, V3, V4, LO1 and LO2",
+    )
+    parser.add_argument(
+        "--out",
+        type=Path,
+        required=True,
+        help="Directory for <subject>.npz priors used by G33 --atlas-dir",
+    )
+    parser.add_argument(
+        "--subjects",
+        nargs="+",
+        required=True,
+        help="Space-separated subjects, including any Bank peers",
+    )
     args = parser.parse_args(argv)
-    if any(not is_component(sub) or sub == "vc_roi" for sub in args.subjects):
-        parser.error("Expected subject names such as sub-0001")
+    if len(set(args.subjects)) != len(args.subjects) or any(
+        not is_component(sub) or sub == "vc_roi" or "," in sub for sub in args.subjects
+    ):
+        parser.error("Use distinct space-separated names such as sub-0001 sub-0006")
     atlas = project(args.data_process.expanduser(), args.dlabel.expanduser())
     out = args.out.expanduser()
     out.mkdir(exist_ok=True, parents=True)

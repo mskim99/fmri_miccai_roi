@@ -9,7 +9,15 @@ from unittest.mock import patch
 
 import numpy as np
 
-from project_atlas import NVERT, ROI_NAMES, _boundary, crop_visual, flat_vertices, main, read_labels
+from project_atlas import (
+    NVERT,
+    ROI_NAMES,
+    _boundary,
+    crop_visual,
+    flat_vertices,
+    main,
+    read_labels,
+)
 from train.roi_masks import read_atlas
 
 GEOMETRY = Path(

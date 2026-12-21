@@ -1,29 +1,25 @@
-"""Render and align meshes, then score class, mesh and image predictions.
+"""Render GLB views for A12 and compute the eight metrics used by evaluate_v4.py.
 
-Use python prism.py score. Heavy metric dependencies are imported only for
-the selected metrics. Category evaluation only requires NumPy.
+File checks use the ordered test UIDs directly. Basic mesh and image evaluation
+can run without a PyTorch installation or any learned metric weights.
 """
 
 from __future__ import annotations
 
-import csv
 import hashlib
 import io
-import json
 import math
-import shutil
 import sys
 from contextlib import ExitStack, redirect_stdout
-from itertools import combinations
 from pathlib import Path
 from time import perf_counter
 from zipfile import BadZipFile, ZipFile
 
 import numpy as np
 
-from preprocess import index_shapenet_zip, read_uids, shapenet_uids, stimulus_foreground
+from preprocess import index_shapenet_zip, shapenet_uids
 
-# Keep the NumPy-only commands available on machines without PyTorch.
+# Keep file checks and basic metrics available on machines without PyTorch.
 try:
     import torch
 except ModuleNotFoundError as exc:
@@ -35,7 +31,7 @@ else:
     from torch import nn
 
 
-# region Rendering and GLB rotation
+# region Rendering
 
 
 def camera_matrices(views, elevation):
@@ -110,7 +106,7 @@ def render(path, output, context, cameras, resolution):
 
 
 def render_views(args):
-    if not torch.cuda.is_available():
+    if torch is None or not torch.cuda.is_available():
         raise ValueError("Rendering requires CUDA-enabled PyTorch and nvdiffrast.")
     if args.views < 1 or args.res < 8 or args.res % 8 or not -90 < args.elev < 90:
         raise ValueError(
@@ -127,43 +123,6 @@ def render_views(args):
     for path in files:
         render(path, args.out / path.stem, context, cameras, args.res)
     print(f"Rendered {len(files)} meshes × {args.views} views in {args.out}")
-
-
-def apply_yaw(source, target, degrees):
-    """Bake a rotation about glTF's Y axis into the mesh, preserving materials."""
-    if degrees % 360 == 0:
-        shutil.copyfile(source, target)
-        return
-
-    import trimesh
-
-    rotation = trimesh.transformations.rotation_matrix(np.deg2rad(degrees), [0, 1, 0])
-    scene = trimesh.load(source, force="scene")
-    meshes = scene.dump()  # Bake the original scene graph transforms first.
-    for mesh in meshes:
-        mesh.apply_transform(rotation)
-    trimesh.Scene(meshes).export(str(target))
-
-
-def apply_yaw_folder(args):
-    if args.out.resolve() == args.glb.resolve():
-        raise ValueError("Use a separate output directory to preserve the input meshes.")
-
-    angles = json.loads(args.sel.read_text(encoding="utf-8"))
-    total = missing = 0
-    for folder in sorted(args.glb.iterdir()):
-        uid = folder.name
-        source = folder / f"{uid}.glb"
-        if not source.is_file():
-            continue
-        target = args.out / uid / source.name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        missing += uid not in angles
-        apply_yaw(source, target, float(angles.get(uid, {}).get("yaw_fix", 0)))
-        total += 1
-    if not total:
-        raise ValueError(f"No <uid>/<uid>.glb files found under {args.glb}")
-    print(f"YAWAPPLY_DONE {total} meshes, {missing} without a yaw estimate copied unchanged")
 
 
 # endregion
@@ -360,7 +319,7 @@ if torch is not None:
 # endregion
 
 
-# region Category, mesh and image metrics
+# region Mesh and image metrics
 
 
 def _duration(seconds):
@@ -370,7 +329,7 @@ def _duration(seconds):
 
 
 def _log(args, stage, message):
-    """Keep stdout and --output reserved for the final JSON."""
+    """Send progress to stderr so report output stays separate."""
     if getattr(args, "log_every", 1):
         print(f"[{stage}] {message}", file=sys.stderr, flush=True)
 
@@ -414,52 +373,6 @@ class _Progress:
             )
 
 
-def load_components(path, uid_list=None):
-    with np.load(path, allow_pickle=False) as data:
-        return component_scores(data, uid_list)
-
-
-def component_scores(data, uid_list=None):
-    names = data["name"].tolist()
-    labels, predictions = data["cls"], data["cls_pred"]
-    classes = data["classes"].tolist()
-    if not names or labels.shape != (len(names),) or predictions.shape != labels.shape:
-        raise ValueError("Expected a label and a prediction per object.")
-    if labels.dtype.kind not in "iu" or predictions.dtype.kind not in "iu":
-        raise ValueError("Expected integer class indices.")
-    if np.any((predictions < 0) | (predictions >= len(classes))):
-        raise ValueError("Predicted index outside the class list.")
-    if np.any((labels < -1) | (labels >= len(classes))):
-        raise ValueError("Invalid ground truth class index.")
-    objects = []
-    seen = set()
-    for name in names:
-        synset, uid = name.split("/")
-        if not all(part and part not in {".", ".."} and "\\" not in part for part in (synset, uid)):
-            raise ValueError(f"Invalid object name {name!r}.")
-        if uid in seen:
-            raise ValueError(f"Duplicate UID {uid!r}.")
-        seen.add(uid)
-        objects.append((synset, uid))
-    if uid_list is not None:
-        requested = read_uids(uid_list)
-        missing = set(requested) - seen
-        if missing:
-            raise ValueError(f"UID missing from components: {min(missing)}")
-        index = {uid: i for i, (_, uid) in enumerate(objects)}
-        rows = [index[uid] for uid in requested]
-        objects = [objects[i] for i in rows]
-        labels, predictions = labels[rows], predictions[rows]
-    known = labels >= 0
-    return objects, {
-        "objects": len(objects),
-        "known_objects": int(known.sum()),
-        "category_accuracy": float((labels[known] == predictions[known]).mean())
-        if known.any()
-        else None,
-    }
-
-
 def _mesh_file(root, synset, uid):
     for stem in (
         root / uid / uid,
@@ -475,13 +388,6 @@ def _mesh_file(root, synset, uid):
             if path.is_file():
                 return path
     return None
-
-
-def mesh_path(root, synset, uid):
-    path = _mesh_file(root, synset, uid)
-    if path is None:
-        raise FileNotFoundError(f"No mesh for {synset}/{uid} in {root}")
-    return path
 
 
 def _reference(root, synset, uid, archives, stack, args):
@@ -566,7 +472,6 @@ def _check_inputs(args, objects, stack, mesh_data=None):
             result["fpd_error"] = "FPD requires at least two objects."
     if args.pred_views:
         dirs = [("pred_views", args.pred_views), ("gt_views", args.gt_views)]
-        dirs.extend((f"appearance_{i}", p) for i, p in enumerate(args.appearance_views or []))
         for name, root in dirs:
             _log(args, "CHECK", f"{name} | {root} | {len(objects) * args.views}장 확인 중")
             absent = [
@@ -628,11 +533,11 @@ def evaluate_meshes(args, objects):
                 state = "" if root.is_dir() else " (directory not found)"
                 errors.append(
                     f"{kind} meshes missing {len(absent)}/{len(objects)} under {root}{state}, "
-                    f"first {absent[0]}. Check --{key}."
+                    f"first {absent[0]}."
                 )
         if errors:
             raise FileNotFoundError(
-                " ".join(errors) + " Use score --mesh --check-files to list all missing IDs."
+                " ".join(errors) + " Run evaluate_v4.py --check-files to list missing IDs."
             )
         return _mesh_metrics(args, pairs, objects)
 
@@ -709,125 +614,6 @@ def render_brightness(path, threshold=127):
     return float(render_foreground(path, threshold).mean())
 
 
-# sRGB to XYZ, normalized by the D65 reference white for CIELAB.
-_XYZ = (
-    np.array(
-        [
-            [0.4124564, 0.3575761, 0.1804375],
-            [0.2126729, 0.7151522, 0.0721750],
-            [0.0193339, 0.1191920, 0.9503041],
-        ]
-    )
-    / np.array([0.95047, 1.0, 1.08883])[:, None]
-)
-
-
-def _color_features(rgb, bins):
-    x = rgb / 255.0
-    maximum = x.max(axis=1)
-    saturation = np.divide(
-        maximum - x.min(axis=1), maximum, out=np.zeros_like(maximum), where=maximum > 0
-    )
-    linear = np.where(x <= 0.04045, x / 12.92, ((x + 0.055) / 1.055) ** 2.4)
-    xyz = linear @ _XYZ.T
-    d = 6 / 29
-    fx, fy, fz = np.where(xyz > d**3, np.cbrt(xyz), xyz / (3 * d**2) + 4 / 29).T
-    a, b = 500 * (fx - fy), 200 * (fy - fz)
-    # Avoid assigning equal-channel grays to different bins due to matrix rounding.
-    a[saturation == 0] = b[saturation == 0] = 0
-    mean_lab = np.array([116 * fy.mean() - 16, a.mean(), b.mean()])
-    # Normalize per view to avoid weighting a larger foreground more heavily.
-    indices = ((np.stack([a, b]) + 128) * (bins / 256)).astype(int).clip(0, bins - 1)
-    hist = np.bincount(indices[0] * bins + indices[1], minlength=bins * bins) / len(rgb)
-    return mean_lab, hist, saturation.mean(), np.hypot(a, b).mean()
-
-
-def _js_distance(p, q):
-    """Base-2 Jensen–Shannon distance on normalized histograms."""
-    midpoint = (p + q) / 2
-
-    def kl(x):
-        nonzero = x > 0
-        return x[nonzero] @ np.log2(x[nonzero] / midpoint[nonzero])
-
-    return math.sqrt(max(0.0, (kl(p) + kl(q)) / 2))
-
-
-def evaluate_color(args, objects):
-    """Aggregate matched views per object, then weight each UID equally."""
-    bins = args.color_bins
-    seeds = getattr(args, "appearance_views", None) or []
-    if not objects or args.views < 1 or not 2 <= bins <= 256:
-        raise ValueError("Color scoring needs objects, positive views and 2–256 bins per axis.")
-    if seeds and (len(seeds) < 2 or len({path.resolve() for path in seeds}) != len(seeds)):
-        raise ValueError("Provide at least two distinct appearance seed directories.")
-    paths = list(dict.fromkeys([args.pred_views, *seeds]))
-    pairs = list(combinations([paths.index(path) for path in seeds], 2))
-    # Keep running totals by category instead of retaining a histogram per UID.
-    totals, spreads = {}, {}
-    progress = _Progress(
-        args, "COLOR", len(objects), f"객체당 {args.views}뷰 | 외형 시드 {len(seeds)}개"
-    )
-    for index, (synset, uid) in enumerate(objects, 1):
-        progress.step(index, uid, "전경 색상 계산 중")
-        if synset not in totals:
-            totals[synset] = (np.zeros((len(paths), 4)), np.zeros((len(paths) + 1, bins * bins)))
-        metrics, hist = totals[synset]
-        if progress.due(index):
-            previous = metrics[0, 1:].copy()
-        for view in range(args.views):
-            filename = f"{view}.png"
-            ref = stimulus_foreground(args.gt_views / uid / filename, args.stimulus_threshold)
-            gt_lab, gt_hist, _, _ = _color_features(ref, bins)
-            hist[-1] += gt_hist
-            labs = []
-            for i, root in enumerate(paths):
-                rgb = render_foreground(root / uid / filename, args.alpha_threshold)
-                lab, pred_hist, saturation, chroma = _color_features(rgb, bins)
-                labs.append(lab)
-                hist[i] += pred_hist
-                metrics[i] += (1, saturation, chroma, np.linalg.norm(lab - gt_lab))
-            if pairs:
-                # Same UID, same camera and shared structure across appearance samples.
-                spread = np.mean([np.linalg.norm(labs[i] - labs[j]) for i, j in pairs])
-                spreads[synset] = spreads.get(synset, 0.0) + float(spread)
-        if progress.due(index):
-            sat, chroma, delta = (metrics[0, 1:] - previous) / args.views
-            progress.done(index, uid, {"saturation": sat, "chroma": chroma, "delta_e76": delta})
-
-    def summarize(i):
-        by_category = {}
-        for synset, (metrics, hist) in totals.items():
-            n, sat, chroma, error = metrics[i]
-            by_category[synset] = {
-                "objects": int(n) // args.views,
-                "saturation": float(sat / n),
-                "chroma": float(chroma / n),
-                "delta_e76": float(error / n),
-                "js_distance": _js_distance(hist[i] / n, hist[-1] / n),
-            }
-        return {
-            key: sum(row[key] * row["objects"] for row in by_category.values()) / len(objects)
-            for key in ("saturation", "chroma", "delta_e76", "js_distance")
-        }, by_category
-
-    result, categories = summarize(0)
-    result["by_category"] = categories
-    if seeds:
-        for synset, row in categories.items():
-            row["seed_spread"] = spreads[synset] / (args.views * row["objects"])
-        result["seed_spread"] = sum(spreads.values()) / (args.views * len(objects))
-        rows = [summarize(paths.index(path))[0] for path in seeds]
-        result["appearance"] = {
-            "pairs": len(pairs),
-            "seeds": [{"views": str(path), **row} for path, row in zip(seeds, rows)],
-            "mean": {key: float(np.mean([r[key] for r in rows])) for key in rows[0]},
-            "std": {key: float(np.std([r[key] for r in rows])) for key in rows[0]},
-        }
-    _log(args, "COLOR", f"전체 평균 | {_numbers(result)}")
-    return result
-
-
 def nway_trials(predicted, positive, n_way, trials, seed):
     rng = np.random.default_rng(seed)
     negatives = np.delete(np.arange(len(predicted)), positive)
@@ -839,6 +625,8 @@ def nway_trials(predicted, positive, n_way, trials, seed):
 
 
 def _load_pointnet(args):
+    if torch is None:
+        raise ImportError("Full evaluation requires PyTorch. Use --basic for CPU metrics.")
     path = pointnet_path(args)
     _log(args, "FPD", f"PointNet 불러오는 중 | {args.device} | {path}")
     try:
@@ -855,7 +643,7 @@ def _image_models(args):
         from torchvision.models import ResNet50_Weights, resnet50
 
         weights = ResNet50_Weights.IMAGENET1K_V2
-        # Torch Hub writes first-download notices to stdout. Keep the JSON parseable.
+        # Keep Torch Hub download messages with the progress logs.
         with redirect_stdout(sys.stderr):
             classifier = resnet50(weights=weights).to(args.device).eval()
         preprocess = weights.transforms()
@@ -942,35 +730,6 @@ METRIC_COLUMNS = (
 )
 
 
-def metric_table(path, rows, args=None):
-    """Write the table at publication precision. JSON keeps the original numbers."""
-    header = ["Methods", *(title for title, _, _ in METRIC_COLUMNS)]
-    table = []
-    for method, result in rows:
-        values = []
-        for _, key, decimals in METRIC_COLUMNS:
-            v = result.get(key)
-            if key == "PSNR" and v == "Infinity":
-                values.append("Infinity")
-            elif isinstance(v, (int, float)) and math.isfinite(v):
-                values.append(f"{v:.{decimals}f}")
-            else:
-                raise ValueError(f"Incomplete evaluation for {method}: missing or invalid {key}.")
-        table.append([method, *values])
-    if not table:
-        raise ValueError("No scores for the metric table.")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", newline="", encoding="utf-8-sig") as stream:
-        writer = csv.writer(stream)
-        writer.writerow(header)
-        writer.writerows(table)
-    if args is not None:
-        _log(args, "RESULT", " | ".join(header))
-        for row in table:
-            _log(args, "RESULT", " | ".join(row))
-        _log(args, "RESULT", f"CSV 저장 완료 | {path} | CD 및 EMD는 ×100")
-
-
 def _evaluate_all(args, objects):
     """Validate the full cohort and initialize weights before the expensive EMD loop."""
     with ExitStack() as stack:
@@ -985,7 +744,7 @@ def _evaluate_all(args, objects):
             ]
             if status.get("fpd_error"):
                 failures.append(status["fpd_error"])
-            raise ValueError(" ".join(failures) + " Run score --all --check-files for details.")
+            raise ValueError(" ".join(failures) + " Run evaluate_v4.py --check-files for details.")
         if args.pred_views.samefile(args.gt_views):
             raise ValueError("Select different predicted and reference view directories.")
         try:
@@ -1001,71 +760,6 @@ def _evaluate_all(args, objects):
         values = _mesh_metrics(args, mesh_data[0], objects, pointnet)
     values.update(evaluate_views(args, objects, image_models))
     return {key: values[key] for _, key, _ in METRIC_COLUMNS}
-
-
-def evaluate(args):
-    start = perf_counter()
-    if bool(args.pred_mesh) != bool(args.gt_mesh) or bool(args.pred_views) != bool(args.gt_views):
-        raise ValueError("Supply both predicted and reference paths for each modality.")
-    if args.fpd_checkpoint and not args.pred_mesh:
-        raise ValueError("FPD requires mesh paths.")
-    if (args.lpips or args.nway) and not args.pred_views:
-        raise ValueError("LPIPS and N-way trials require both view paths.")
-    if args.samples < 2 or min(args.views, args.trials) < 1 or args.seed < 0:
-        raise ValueError(
-            "Use at least two samples, positive views and trials, and a nonnegative seed."
-        )
-
-    color = getattr(args, "color", False)
-    if color and not args.pred_views:
-        raise ValueError("Color scoring requires predicted and reference view paths.")
-    if getattr(args, "appearance_views", None) and not color:
-        raise ValueError("Appearance seed scoring requires --color.")
-    _log(args, "EVAL", f"평가 목록 읽는 중 | {args.components}")
-    objects, scores = load_components(args.components, getattr(args, "uid_list", None))
-    _log(args, "EVAL", f"목록 확인 완료 | {_numbers(scores)}")
-    if getattr(args, "check_files", False):
-        with ExitStack() as stack:
-            status = _check_inputs(args, objects, stack)
-        emit_scores(args, status)
-        state = "정상" if status["ok"] else "누락 확인"
-        _log(args, "CHECK", f"파일 검사 완료 | {state} | 경과 {_duration(perf_counter() - start)}")
-        if not status["ok"]:
-            raise SystemExit(1)
-        return status
-    if getattr(args, "all_metrics", False):
-        _log(
-            args, "EVAL", f"전체 8개 지표 | {args.method} | {args.trials} trials | seed={args.seed}"
-        )
-        scores.update(_evaluate_all(args, objects))
-    else:
-        if args.pred_mesh:
-            if args.fpd_checkpoint and len(objects) < 2:
-                raise ValueError("FPD requires at least two objects.")
-            scores.update(evaluate_meshes(args, objects))
-        if args.pred_views and (
-            not color or getattr(args, "image", False) or args.lpips or args.nway
-        ):
-            scores.update(evaluate_views(args, objects))
-    if color:
-        scores["color"] = evaluate_color(args, objects)
-    emit_scores(args, scores)
-    _log(
-        args, "EVAL", f"평가 완료 | {len(objects)}개 | 총 경과 {_duration(perf_counter() - start)}"
-    )
-    return scores
-
-
-def emit_scores(args, scores):
-    report = json.dumps(scores, indent=2, allow_nan=False)
-    if getattr(args, "output", None):
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(report + "\n", encoding="utf-8")
-        _log(args, "EVAL", f"JSON 저장 완료 | {args.output}")
-    if getattr(args, "csv", None) and not getattr(args, "check_files", False):
-        metric_table(args.csv, [(str(args.method), scores)], args)
-    print(report, flush=True)
-    return scores
 
 
 # endregion

@@ -1,21 +1,35 @@
-"""Frozen training-only G33 ROI banks, self-excluded matches and peer contrast."""
+"""Frozen G33 reference bank and split-specific ROI query descriptors."""
 
 from __future__ import annotations
 
 import hashlib
 import json
+from pathlib import Path
+from shutil import copyfile
+from tempfile import TemporaryDirectory
 from zipfile import BadZipFile
 
 import numpy as np
 import torch
-from omegaconf import OmegaConf
 
 from preprocess import FRAMES, is_component, read_keys
 from train.g33_encoder import encode_batches, mask_for_subject
 from train.g33_feat import _save_token, split_for_v4
-from train.roi_bank import roi_match
-from train.roi_masks import N_ROIS, P, ROI_NAMES
-from train.run_io import fingerprint, log_line, record_run, save_torch, write_report
+from train.roi_masks import N_ROIS, ROI_NAMES, P
+from train.run_io import (
+    fingerprint,
+    log_line,
+    read_json,
+    record_run,
+    save_torch,
+    write_report,
+)
+
+
+def _write_receipt(path, contents):
+    write_report(path, contents)
+    if read_json(path) != contents:
+        raise OSError(f"Could not verify G33 cache receipt at {path}")
 
 
 def _scan_revisions(root, subject, keys):
@@ -29,8 +43,10 @@ def _scan_revisions(root, subject, keys):
 
 
 def _bank_inputs(args, refs):
+    from omegaconf import OmegaConf
+
     source = args.atlas_dir or args.roi_masks
-    if not source:
+    if not source or (args.atlas_dir and args.roi_masks):
         raise ValueError("G33 needs aligned atlas priors or fitted ROI masks.")
     config = args.encoder_config
     if OmegaConf.is_config(config):
@@ -73,6 +89,15 @@ def _bank_inputs(args, refs):
     }
 
 
+def _normalized(rows):
+    return (
+        rows.dtype == torch.float32
+        and torch.isfinite(rows).all()
+        and (rows.mean(-1).abs() < 1e-5).all()
+        and ((rows.norm(dim=-1) - 1).abs() < 1e-5).all()
+    )
+
+
 def _encode(args, subject, mask, keys):
     done = 0
     for batch, rows in encode_batches(args, subject, args.encoders[subject], mask, keys):
@@ -82,13 +107,80 @@ def _encode(args, subject, mask, keys):
             or rows.ndim != 3
             or rows.shape[:2] != (len(batch), N_ROIS)
             or rows.size(2) < 2
-            or not torch.isfinite(rows).all()
+            or not _normalized(rows)
         ):
             raise ValueError(f"Invalid G33 descriptors or key order for {subject}")
         done += len(batch)
         yield batch, rows.float().cpu()
     if done != len(keys):
         raise ValueError(f"Incomplete G33 scans for {subject}: {done}/{len(keys)}")
+
+
+def _open_bank(path, peers, refs):
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    s, k = len(peers), len(refs)
+    bank = state["bank_h"]
+    masks = state["roi_masks"]
+    if (
+        state["subjects"] != list(peers)
+        or state["refs"] != refs
+        or state["roi_names"] != list(ROI_NAMES)
+        or bank.ndim != 4
+        or bank.shape[:3] != (s, k, N_ROIS)
+        or bank.size(-1) < 2
+        or not _normalized(bank)
+        or masks.shape != (s, N_ROIS, P)
+        or not torch.isfinite(masks).all()
+        or (masks < 0).any()
+        or (masks.sum(-1) <= 0).any()
+        or (masks.sum(1) > 1.00001).any()
+        or state["bank_ok"].shape != (s, k)
+        or state["bank_ok"].dtype != torch.bool
+        or not state["bank_ok"].all()
+    ):
+        raise ValueError(f"Invalid cached G33 bank: {path}")
+    return state
+
+
+def load_bank(args):
+    """Verify the immutable bank without opening scans, images or encoder weights."""
+    root = args.out / "roi_bank"
+    path = root / "bank.pt"
+    meta = read_json(root / "manifest.json")
+    digest = fingerprint([path])
+    if (
+        meta.get("format") != "g33-roi-v1"
+        or digest != read_json(root / "ready.json").get("bank")
+        or not set(args.subs) <= set(meta["subjects"])
+    ):
+        raise ValueError(f"Inconsistent G33 bank or subject selection at {root}")
+    return _open_bank(path, meta["subjects"], meta["refs"]), digest
+
+
+def _import_bank(src, dest, inputs):
+    """Copy an approved v11 or v12 frozen bank. Never write into its original run."""
+    if src.resolve() == dest.resolve():
+        raise ValueError(
+            "Set --reuse-bank to the original roi_bank folder and --out to a new root."
+        )
+    if (dest / "ready.json").is_file():
+        return
+    manifest = read_json(src / "manifest.json")
+    if manifest != json.loads(json.dumps(inputs, default=str)):
+        changed = [k for k in inputs if inputs[k] != manifest.get(k)]
+        raise ValueError(
+            f"Existing Bank inputs differ ({changed}). Check the data, mask, subjects and --hold or omit --reuse-bank."
+        )
+    receipt = read_json(src / "ready.json")
+    with TemporaryDirectory(dir=dest, prefix=".bank-") as tmp:
+        staged = Path(tmp) / "bank.pt"
+        copyfile(src / "bank.pt", staged)
+        if receipt.get("bank") != fingerprint([staged]):
+            raise ValueError(f"Invalid source Bank checksum in {src}")
+        _open_bank(staged, inputs["subjects"], inputs["refs"])
+        staged.replace(dest / "bank.pt")
+    _write_receipt(dest / "ready.json", receipt)
+    log_line(f"[G33 BANK] 기존 Bank 검증 및 복사 완료 | {src} → {dest}")
 
 
 def _bank(args, refs):
@@ -99,20 +191,13 @@ def _bank(args, refs):
     log_line(f"[G33 BANK] 참조 확인 | 피험자 {s}명 | ROI {N_ROIS}개 | 학습 객체 {k}개")
     inputs = _bank_inputs(args, refs)
     record_run(args.bank_dir, inputs)
+    if getattr(args, "reuse_bank", None):
+        _import_bank(args.reuse_bank, args.bank_dir, inputs)
     if path.is_file() and receipt.is_file():
         digest = fingerprint([path])
-        if json.loads(receipt.read_text(encoding="utf-8"))["bank"] != digest:
+        if read_json(receipt)["bank"] != digest:
             raise ValueError(f"G33 Bank fingerprint mismatch in {path}. Choose a fresh --out.")
-        state = torch.load(path, map_location="cpu", weights_only=True)
-        if (
-            state["subjects"] != list(args.peers)
-            or state["refs"] != refs
-            or state["roi_names"] != list(ROI_NAMES)
-            or state["bank_h"].shape[:3] != (s, k, N_ROIS)
-            or state["roi_masks"].shape != (s, N_ROIS, P)
-            or not state["bank_ok"].all()
-        ):
-            raise ValueError(f"Invalid cached G33 bank: {path}")
+        state = _open_bank(path, args.peers, refs)
         log_line(f"[G33 BANK] 고정 Bank 재사용 | {path}")
         return state, digest
 
@@ -143,103 +228,187 @@ def _bank(args, refs):
         "bank_ok": torch.ones(s, k, dtype=torch.bool),
     }
     save_torch(state, path)
+    saved = _open_bank(path, args.peers, refs)
+    if any(not torch.equal(saved[k], state[k]) for k in ("bank_h", "roi_masks", "bank_ok")):
+        raise OSError(f"G33 Bank write verification failed for {path}")
+    del saved
     digest = fingerprint([path])
-    write_report(receipt, {"bank": digest})
+    _write_receipt(receipt, {"bank": digest})
     log_line(f"[G33 BANK] 저장 완료 | {tuple(bank.shape)} | {path}")
     return state, digest
 
 
-def _valid_pair(profile_path, weight_path, k, col):
-    try:
-        p, w = [np.load(f, allow_pickle=False, mmap_mode="r") for f in (profile_path, weight_path)]
-        return (
-            all(
-                isinstance(x, np.ndarray)
-                and x.dtype == np.float32
-                and x.shape == (N_ROIS, k)
-                and np.isfinite(x).all()
-                for x in (p, w)
-            )
-            and (w >= 0).all()
-            and np.allclose(w.sum(-1), 1.0, atol=1e-5)
-            and (col < 0 or not (p[:, col].any() or w[:, col].any()))
-        )
-    except (OSError, ValueError, EOFError, BadZipFile):
-        return False
+def _read_query(path, width, checksum):
+    """Return a verified row or None so G33 can rebuild one damaged file."""
+    if checksum:
+        try:
+            data = np.load(path, allow_pickle=False)
+            if (
+                isinstance(data, np.ndarray)
+                and data.dtype == np.float32
+                and data.shape == (N_ROIS, width)
+                and np.isfinite(data).all()
+                and hashlib.sha256(data).hexdigest() == checksum
+            ):
+                return data
+        except (OSError, ValueError, EOFError, BadZipFile, BufferError):
+            pass
+    return None
 
 
-def _profiles(args, subject, splits, state, digest, revision):
+def _query_receipt(folder, subject, digest):
+    info = read_json(folder / "ready.json")
+    if (
+        info.get("subject") != subject
+        or info.get("bank") != digest
+        or not isinstance(info.get("queries"), dict)
+    ):
+        raise ValueError(f"Incompatible G33 query cache in {folder}")
+    return info["queries"]
+
+
+def load_queries(root, subject, state, digest, split, uids):
+    """Shared validation and ordered reads for held-out and test queries."""
+    meta = read_json(root / "manifest.json")
+    if (
+        meta["subject"] != subject
+        or meta["bank"] != digest
+        or meta["refs"] != state["refs"]
+        or meta["peers"] != state["subjects"]
+        or meta["roi_names"] != list(ROI_NAMES)
+    ):
+        raise ValueError(f"G33 {split} inputs do not match the decoder bank at {root}")
+    folder = root / split
+    hashes = _query_receipt(folder, subject, digest)
+    width = state["bank_h"].size(-1)
+    rows = np.empty((len(uids), N_ROIS, width), dtype=np.float32)
+    for i, uid in enumerate(uids):
+        path = folder / "queries" / f"{uid}.npy"
+        row = _read_query(path, width, hashes.get(uid))
+        if row is None:
+            raise ValueError(f"Invalid G33 {split} query at {path}. Run g33 --resume.")
+        rows[i] = row
+    return rows
+
+
+def _queries(args, subject, splits, state, digest):
     root = args.out / subject / "g33"
     refs, peers = state["refs"], state["subjects"]
+    # This manifest is deliberately independent of the test split. A training-only
+    # cache can later be extended to test scans without invalidating its bank.
     record_run(
         root,
         {
-            "format": "g33-roi-v1",
+            "format": "g33-queries-v1",
             "subject": subject,
             "source": "roi",
-            "splits": fingerprint(
-                args.data_root / f"annotations/core_{s}_list.txt" for s in ("train", "test")
-            ),
             "hold": args.hold,
             "refs": refs,
             "peers": peers,
             "bank": digest,
             "roi_names": list(ROI_NAMES),
-            "scans": revision,
+            "width": state["bank_h"].size(-1),
         },
     )
-    bank, valid = state["bank_h"], state["bank_ok"]
     sid = peers.index(subject)
+    bank = state["bank_h"][sid]
     columns = {key: i for i, key in enumerate(refs)}
     pending, unseen, seen = {}, [], []
+    checksums, previous = {}, {}
     for split, keys in splits.items():
-        profiles, weights = (root / split / name for name in ("profiles", "weights"))
-        for folder in (profiles, weights):
-            folder.mkdir(parents=True, exist_ok=True)
-            stale = {p.stem for p in folder.glob("*.npy")} - {k.split("/")[1] for k in keys}
-            if stale:
-                raise ValueError(f"Unexpected G33 UID in {folder}: {min(stale)}")
+        folder = root / split
+        record_run(
+            folder,
+            {
+                "subject": subject,
+                "bank": digest,
+                "annotation": fingerprint([args.data_root / f"annotations/core_{split}_list.txt"]),
+                "scans": _scan_revisions(args.data_root, subject, keys),
+            },
+        )
+        queries = folder / "queries"
+        queries.mkdir(parents=True, exist_ok=True)
+        stale = {p.stem for p in queries.glob("*.npy")} - {k.split("/")[1] for k in keys}
+        if stale:
+            raise ValueError(f"Unexpected G33 UID in {queries}: {min(stale)}")
+        receipt = folder / "ready.json"
+        cached = (
+            _query_receipt(folder, subject, digest) if args.resume and receipt.is_file() else {}
+        )
+        imported = {}
+        source = getattr(args, "reuse_v12", None)
+        if source and any(key not in columns for key in keys):
+            source = source / subject / "g33" / split
+            if (source / "ready.json").is_file():
+                if read_json(source / "manifest.json") != read_json(folder / "manifest.json"):
+                    raise ValueError(
+                        f"Changed annotations or scans in {source}. Use --reuse-bank to recompute queries."
+                    )
+                imported = _query_receipt(source, subject, digest)
+        previous[split] = cached
+        checksums[split] = {}
         for key in keys:
-            name = key.split("/")[1] + ".npy"
-            pair = (profiles / name, weights / name)
-            if args.resume and _valid_pair(*pair, len(refs), columns.get(key, -1)):
+            uid = key.split("/")[1]
+            path = queries / f"{uid}.npy"
+            # References can be verified (and restored) directly from the fixed bank.
+            checksum = (
+                hashlib.sha256(bank[columns[key]].numpy().tobytes()).hexdigest()
+                if key in columns
+                else cached.get(uid)
+            )
+            if args.resume and _read_query(path, bank.size(-1), checksum) is not None:
+                checksums[split][uid] = checksum
                 continue
-            pending[key] = pair
+            if key not in columns and uid in imported:
+                row = _read_query(source / "queries" / path.name, bank.size(-1), imported[uid])
+                if row is not None:
+                    _save_token(path, row)
+                    checksums[split][uid] = imported[uid]
+                    continue
+            pending[key] = (split, path)
             (seen if key in columns else unseen).append(key)
+        if any(key in pending for key in keys):
+            receipt.unlink(missing_ok=True)
     total = len(pending)
     log_line(
-        f"[G33 ROI] {subject} | 매칭 대상 {total}개 | 재사용 {sum(map(len, splits.values())) - total}개"
+        f"[G33 ROI] {subject} | 쿼리 저장 대상 {total}개 | 재사용 {sum(map(len, splits.values())) - total}개"
     )
 
-    def queries():
-        # Reuse bank rows as training queries. No second pass over training references.
+    def batches():
         for start in range(0, len(seen), args.bs):
             batch = seen[start : start + args.bs]
-            yield batch, bank[sid, [columns[key] for key in batch]]
+            yield batch, bank[[columns[key] for key in batch]]
+        # Only held-out and test queries need an extra pass through the frozen ViT.
         if unseen:
             yield from _encode(args, subject, state["roi_masks"][sid], unseen)
 
-    for i, (batch, rows) in enumerate(queries(), 1):
-        ids = torch.full((len(batch),), sid, dtype=torch.long, device=bank.device)
-        excluded = torch.tensor([columns.get(key, -1) for key in batch], device=bank.device)
-        profile, stats = roi_match(rows.to(bank.device), bank, valid, ids, excluded)
-        p = profile.cpu().numpy()
-        w = stats["roi_weights"].cpu().numpy()
-        if not np.isfinite(p).all() or not np.isfinite(w).all():
-            raise ValueError(f"Non-finite G33 ROI match for {subject} {batch}")
-        for key, value, weight in zip(batch, p, w):
-            f, g = pending.pop(key)
-            _save_token(g, weight)
-            _save_token(f, value)
+    for i, (batch, rows) in enumerate(batches(), 1):
+        if rows.size(-1) != bank.size(-1):
+            raise ValueError(f"G33 query width differs from bank for {subject}")
+        for key, row in zip(batch, rows.numpy()):
+            split, path = pending.pop(key)
+            _save_token(path, row)
+            checksum = hashlib.sha256(row.tobytes()).hexdigest()
+            if _read_query(path, bank.size(-1), checksum) is None:
+                raise OSError(f"G33 query write verification failed for {path}")
+            checksums[split][path.stem] = checksum
         done = total - len(pending)
         if i == 1 or i % args.log_every == 0 or done == total:
-            log_line(f"[G33 ROI] {subject} | 매칭 {done}/{total} ({done / total:.1%})")
-    log_line(f"[G33 ROI] {subject} | 프로파일 및 가중치 [{N_ROIS},{len(refs)}] | {root}")
+            log_line(f"[G33 ROI] {subject} | 쿼리 {done}/{total} ({done / total:.1%})")
+    for split, keys in splits.items():
+        if len(checksums[split]) != len(keys):
+            raise ValueError(f"Incomplete G33 query cache for {subject} {split}")
+        receipt = root / split / "ready.json"
+        if not receipt.exists() or previous[split] != checksums[split]:
+            _write_receipt(
+                receipt, {"subject": subject, "bank": digest, "queries": checksums[split]}
+            )
+    log_line(f"[G33 ROI] {subject} | float32 쿼리 [{N_ROIS},{bank.size(-1)}] | {root}")
 
 
 @torch.inference_mode()
 def run_g33(args):
-    """Build the shared reference bank once and match every requested subject."""
+    """Build one frozen reference bank and cache ROI queries for the requested targets."""
     for subjects in (args.peers, args.subs):
         if (
             not subjects
@@ -251,34 +420,25 @@ def run_g33(args):
         raise ValueError("Every G33 target subject must be included in the peer bank")
     if min(args.bs, args.log_every) < 1:
         raise ValueError("G33 needs a positive batch size and log interval")
-    splits = {s: read_keys(args.data_root, s) for s in ("train", "test")}
+    splits = {"train": read_keys(args.data_root, "train")}
     uids = {key.split("/")[1] for key in splits["train"]}
-    if uids.intersection(key.split("/")[1] for key in splits["test"]):
-        raise ValueError("G33 train/test UID overlap")
+    train_only = getattr(args, "train_only", False)
+    if not train_only or (args.data_root / "annotations/core_test_list.txt").is_file():
+        test = read_keys(args.data_root, "test")
+        if uids.intersection(key.split("/")[1] for key in test):
+            raise ValueError("G33 train/test UID overlap")
+        if not train_only:
+            splits["test"] = test
     train, _ = split_for_v4(uids, args.hold)
     selected = set(train)
     refs = [key for key in splits["train"] if key.split("/")[1] in selected]
     if len(refs) < 2:
         raise ValueError("G33 needs at least two reference UIDs after --hold")
-    if len(args.peers) == 1:
-        log_line("[G33 ROI] 단일 피험자 | 비교 피험자가 없어 peer contrast 생략 | 자체 유사도 사용")
-    elif len(refs) == 2:
-        raise ValueError(
-            "Peer contrast needs at least three training UIDs after --hold. With two, self-exclusion leaves only identical diagonal similarities."
-        )
-    else:
-        log_line(f"[G33 ROI] peer contrast | 비교 집단 {', '.join(args.peers)}")
-    # Require all scans for targets. Peer-only subjects need training references alone.
-    # These revisions identify query outputs only, never the Bank or fitted masks.
-    revisions = {
-        sub: _scan_revisions(args.data_root, sub, splits["train"] + splits["test"])
-        for sub in args.subs
-    }
+    if len(args.peers) > 1 and len(refs) == 2:
+        raise ValueError("Peer contrast needs at least three training UIDs after --hold.")
     if torch.device(args.device).type == "cuda" and not torch.cuda.is_available():
-        raise ValueError("CUDA unavailable. Try g33 --device cpu or --g33-device cpu for G33.")
+        raise ValueError("CUDA unavailable. Try g33 --device cpu for G33.")
     state, digest = _bank(args, refs)
-    for name in ("bank_h", "bank_ok"):
-        state[name] = state[name].to(args.device)
     for subject in args.subs:
-        _profiles(args, subject, splits, state, digest, revisions[subject])
+        _queries(args, subject, splits, state, digest)
     return args.bank_dir / "bank.pt"

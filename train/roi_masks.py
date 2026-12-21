@@ -1,7 +1,10 @@
 """Fit one fixed soft ROI mask per subject on fMRI-Shape training frames.
 
-The input atlas must already be mapped onto the subject's fMRI-Shape layout.
-This module never infers anatomical locations from the pixel coordinates.
+Supply aligned atlas priors from project_atlas.py or matching subject maps.
+This standalone command fits all available training scans. For a validation
+holdout, supply the priors directly to G33 with --atlas-dir so only training
+references contribute to the fit. A precomputed mask is accepted only if
+its fitted UIDs exactly match the selected bank references.
 """
 
 from __future__ import annotations
@@ -10,6 +13,7 @@ from __future__ import annotations
 if __name__ == "__main__" and not __package__:
     import sys as _sys
     from pathlib import Path as _Path
+
     _sys.path.insert(0, str(_Path(__file__).resolve().parents[1]))
 
 
@@ -184,7 +188,9 @@ def load_masks(folder, subjects, train_keys, *, available_keys=None):
         with np.load(path, allow_pickle=False) as z:
             required = {"subject", "roi_names", "train_keys", "mask"}
             if not required.issubset(z.files):
-                raise ValueError(f"{path} is not a fitted mask. Run python -m train.roi_masks first.")
+                raise ValueError(
+                    f"{path} is not a fitted mask. Run python -m train.roi_masks first."
+                )
             _check_identity(z, subject)
             if list(z["train_keys"].astype(str)) != list(train_keys):
                 raise ValueError(f"{path}: training IDs or order changed. Refit ROI masks.")
@@ -203,17 +209,31 @@ def load_masks(folder, subjects, train_keys, *, available_keys=None):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--data", type=Path, required=True, help="fMRI-Shape root")
     parser.add_argument(
-        "--atlas-dir", type=Path, required=True, help="Aligned <subject>.npz priors"
+        "--data",
+        type=Path,
+        required=True,
+        help="fMRI-Shape root containing annotations and subject scan folders",
     )
-    parser.add_argument("--out", type=Path, required=True, help="Separate mask directory")
+    parser.add_argument(
+        "--atlas-dir",
+        type=Path,
+        required=True,
+        help="Aligned <subject>.npz priors in V1, V2, V3, V4, LO1, LO2 order",
+    )
+    parser.add_argument(
+        "--out", type=Path, required=True, help="Separate mask directory for G33 --roi-masks"
+    )
     parser.add_argument(
         "--subjects", nargs="+", required=True, help="Space-separated subject names"
     )
     parser.add_argument("--tau", type=float, default=1.0, help="Affinity temperature")
     parser.add_argument("--background-logit", type=float, default=0.0, help="Background score c0")
     args = parser.parse_args(argv)
+    if len(set(args.subjects)) != len(args.subjects) or any(
+        not is_component(sub) or "," in sub for sub in args.subjects
+    ):
+        parser.error("Use distinct space-separated names such as sub-0001 sub-0006")
     for subject in args.subjects:
         build_subject(
             args.data,

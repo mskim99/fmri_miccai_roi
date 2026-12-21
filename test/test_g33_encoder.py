@@ -1,9 +1,9 @@
 """Independent G33 mask fitting, subject identity and frozen feature encoding."""
 
+import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-import unittest
 from unittest.mock import patch
 
 import numpy as np
@@ -13,7 +13,7 @@ from torch.nn import functional as F
 from preprocess import FRAMES, load_fmri
 from train import g33_encoder as g33
 from train.model import EncoderConfig, fMRI_Encoder
-from train.roi_masks import P, ROI_NAMES, fit_mask, patch_mean
+from train.roi_masks import ROI_NAMES, P, fit_mask, patch_mean
 
 
 class G33EncoderTest(unittest.TestCase):
@@ -132,6 +132,49 @@ class G33EncoderTest(unittest.TestCase):
             avg = F.layer_norm(pooled, (16,)).mean(0)
             expected = F.normalize(avg - avg.mean(), dim=0)
         torch.testing.assert_close(rows[-1, 1], expected, atol=1e-6, rtol=1e-5)
+
+    def test_real_frozen_encoder_bank_and_query_cache(self):
+        from train.g33_bank import run_g33
+
+        args = self.args
+        args.out = self.root / "output"
+        args.bank_dir = args.out / "roi_bank"
+        args.encoders = {self.subject: self.vit}
+        args.subs = args.peers = [self.subject]
+        args.resume = False
+        args.train_only = True
+        args.hold = 0.0
+        self.root.joinpath("annotations/core_train_list.txt").write_text("\n".join(self.refs))
+        test_file = self.root / "annotations/core_test_list.txt"
+        test_file.unlink()
+        state = fMRI_Encoder(args.encoder_config).state_dict()
+        state["aggregation.bias"] = torch.zeros(4)
+        torch.save({"model": {"module.fmri_encoder." + k: v for k, v in state.items()}}, self.vit)
+        path = run_g33(args)
+        cache = args.out / self.subject / "g33"
+        self.assertFalse((cache / "test").exists())
+        bank = torch.load(path, weights_only=True, map_location="cpu")
+        for i, key in enumerate(self.refs):
+            uid = key.split("/")[1]
+            actual = np.load(cache / "train/queries" / f"{uid}.npy", allow_pickle=False)
+            np.testing.assert_array_equal(actual, bank["bank_h"][0, i].numpy())
+        test_file.write_text("cat/x")
+        args.train_only = False
+        args.resume = True
+        with patch.object(g33, "load_fmri", wraps=load_fmri) as fetch:
+            run_g33(args)
+            run_g33(args)
+        self.assertEqual([call.args[2] for call in fetch.call_args_list], ["cat/x"])
+        actual = np.load(cache / "test/queries/x.npy", allow_pickle=False)
+        self.assertEqual(actual.shape, (6, 16))
+        np.testing.assert_allclose(np.linalg.norm(actual, axis=-1), 1, atol=1e-6)
+
+    def test_reject_incomplete_encoder_weights(self):
+        state = fMRI_Encoder(self.args.encoder_config).state_dict()
+        del state["blocks.0.norm1.weight"]
+        torch.save(state, self.vit)
+        with self.assertRaisesRegex(ValueError, "blocks.0.norm1.weight"):
+            g33._read_encoder(self.vit, self.args.encoder_config)
 
     def test_failed_fit_never_replaces_previous_mask(self):
         g33.mask_for_subject(self.args, self.subject, self.refs)

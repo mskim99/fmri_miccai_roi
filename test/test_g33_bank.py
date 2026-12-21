@@ -1,5 +1,6 @@
-"""G33 bank lifecycle and exact six-ROI peer profiles on synthetic frozen features."""
+"""G33 fixed reference bank, raw ROI queries, integrity checks and train-only use."""
 
+import hashlib
 import json
 import unittest
 from contextlib import redirect_stdout
@@ -37,7 +38,7 @@ class G33BankTests(unittest.TestCase):
         self.args = SimpleNamespace(
             out=root / "output",
             data_root=root,
-            bank_dir=root / "output/shared",
+            bank_dir=root / "output/roi_bank",
             roi_masks=None,
             atlas_dir=root / "atlas",
             tau=1.0,
@@ -95,29 +96,19 @@ class G33BankTests(unittest.TestCase):
         self.log = stream.getvalue()
         return path
 
-    def check_profile(self, key):
-        # Calculate the figure's explicit S_s - S_peer instead of using the
-        # implementation's matrix-free identity to construct the expected value.
-        own = torch.stack([self.rows[self.target, k] for k in self.refs], 1)
-        similarities = own @ own.transpose(1, 2)
-        if len(self.args.peers) > 1:
-            peer = torch.stack([self.rows[self.peer, k] for k in self.refs], 1)
-            similarities -= peer @ peer.transpose(1, 2)
-        scores = (own * self.rows[self.target, key][:, None]).sum(-1)
-        if key in self.refs:
-            scores[:, self.refs.index(key)] = -torch.inf
-        weights = scores.softmax(-1)
-        profile = (weights[:, None] @ similarities).squeeze(1)
-        if key in self.refs:
-            profile[:, self.refs.index(key)] = 0
+    def check_query(self, key):
         split = self.inputs / ("train" if key in self.train else "test")
-        filename = key.split("/")[1] + ".npy"
-        for name, expected in (("weights", weights), ("profiles", profile)):
-            actual = np.load(split / name / filename)
-            self.assertEqual(actual.dtype, np.float32)
-            np.testing.assert_allclose(actual, expected.numpy(), atol=1e-6)
+        uid = key.split("/")[1]
+        actual = np.load(split / "queries" / f"{uid}.npy", allow_pickle=False)
+        self.assertEqual(actual.dtype, np.float32)
+        self.assertEqual(actual.shape, (6, 8))
+        np.testing.assert_array_equal(actual, self.rows[self.target, key].numpy())
+        receipt = json.loads((split / "ready.json").read_text())
+        self.assertEqual(receipt["queries"][uid], hashlib.sha256(actual.tobytes()).hexdigest())
+        self.assertFalse((split / "profiles").exists())
+        self.assertFalse((split / "weights").exists())
 
-    def test_shared_order_no_leakage_and_exact_peer_profiles(self):
+    def test_shared_order_no_leakage_and_exact_roi_queries(self):
         path = self.run_bank()
         ck = torch.load(path, map_location="cpu", weights_only=True)
         self.assertEqual(ck["bank_h"].shape, (2, 3, 6, 8))
@@ -129,15 +120,15 @@ class G33BankTests(unittest.TestCase):
         self.assertEqual(self.calls, self.fits + [(self.target, self.held + self.test)])
         self.assertFalse((self.args.out / self.peer).exists())
         for key in self.train + self.test:
-            self.check_profile(key)
+            self.check_query(key)
         meta = json.loads((self.inputs / "manifest.json").read_text())
         self.assertEqual(meta["bank"], fingerprint([path]))
-        self.assertEqual(meta["format"], "g33-roi-v1")
+        self.assertEqual(meta["format"], "g33-queries-v1")
         self.assertEqual(meta["refs"], self.refs)
         self.assertEqual(meta["peers"], self.args.peers)
         self.assertIn("100.0%", self.log)
 
-    def test_both_targets_keep_one_bank_and_separate_profiles(self):
+    def test_both_targets_keep_one_bank_and_separate_queries(self):
         self.args.subs = list(self.args.peers)
         for key in self.held + self.test:
             self.scan(self.peer, key).write_bytes(b"peer")
@@ -150,18 +141,38 @@ class G33BankTests(unittest.TestCase):
             meta = json.loads((folder / "manifest.json").read_text())
             self.assertEqual(meta["bank"], fingerprint([path]))
             self.assertEqual(meta["subject"], sub)
-            self.assertEqual(
-                len(list(folder.glob("*/profiles/*.npy"))), len(self.train + self.test)
-            )
-        a, b = (np.load(self.args.out / sub / "g33/test/profiles/x.npy") for sub in self.args.subs)
+            self.assertEqual(len(list(folder.glob("*/queries/*.npy"))), len(self.train + self.test))
+        a, b = (np.load(self.args.out / sub / "g33/test/queries/x.npy") for sub in self.args.subs)
         self.assertFalse(np.array_equal(a, b))
 
-    def test_single_subject_uses_own_similarity_only(self):
+    def test_v12_import_avoids_reencoding_and_repairs_corrupt_query_in_new_root(self):
+        self.run_bank()
+        a = self.args
+        a.reuse_v12, a.reuse_bank = a.out, a.bank_dir
+        old = self.inputs / "test/queries/y.npy"
+        old.write_bytes(b"damaged")
+        a.out = a.out.with_name("v13")
+        a.bank_dir = a.out / "roi_bank"
+        self.inputs = a.out / self.target / "g33"
+        self.calls.clear()
+        self.fits.clear()
+        self.run_bank()
+        self.assertEqual(self.calls, [(self.target, ["syn/y"])])
+        self.assertEqual(self.fits, [])
+        self.assertEqual(old.read_bytes(), b"damaged")
+        for key in self.held + self.test:
+            self.check_query(key)
+        self.scan(self.target, "syn/x").write_bytes(b"scan changed")
+        a.out = a.out.with_name("other")
+        a.bank_dir = a.out / "roi_bank"
+        with self.assertRaisesRegex(ValueError, "Changed annotations or scans"):
+            self.run_bank()
+
+    def test_single_subject_caches_the_same_descriptors(self):
         self.args.peers = [self.target]
         self.run_bank()
-        self.assertIn("peer contrast 생략", self.log)
         for key in self.train + self.test:
-            self.check_profile(key)
+            self.check_query(key)
 
     def test_resume_reuses_bank_and_repairs_only_missing_or_invalid_queries(self):
         path = self.run_bank()
@@ -171,14 +182,79 @@ class G33BankTests(unittest.TestCase):
         self.args.resume = True
         self.run_bank()
         self.assertEqual(self.calls, [])
-        (self.inputs / "train/profiles" / (self.refs[0].split("/")[1] + ".npy")).unlink()
-        (self.inputs / "test/weights/y.npy").write_bytes(b"partial")
+        (self.inputs / "train/queries" / (self.refs[0].split("/")[1] + ".npy")).unlink()
+        (self.inputs / "test/queries/y.npy").write_bytes(b"partial")
         self.run_bank()
         self.assertEqual(self.fits, [])
         self.assertEqual(self.calls, [(self.target, ["syn/y"])])
         self.assertEqual(path.stat().st_mtime_ns, old_time)
-        self.check_profile(self.refs[0])
-        self.check_profile("syn/y")
+        self.check_query(self.refs[0])
+        self.check_query("syn/y")
+
+    def test_swapped_normalized_queries_are_repaired_on_resume(self):
+        self.run_bank()
+        self.args.resume = True
+        self.calls.clear()
+        train = self.inputs / "train/queries"
+        test = self.inputs / "test/queries"
+        (test / "y.npy").write_bytes((test / "x.npy").read_bytes())
+        ref = train / (self.refs[0].split("/")[1] + ".npy")
+        ref.write_bytes((test / "x.npy").read_bytes())
+        self.run_bank()
+        self.assertEqual(self.calls, [(self.target, ["syn/y"])])
+        self.check_query("syn/y")
+        self.check_query(self.refs[0])
+
+    def test_train_only_then_add_test_without_rebuilding_bank(self):
+        self.args.train_only = True
+        testlist = self.ann / "core_test_list.txt"
+        testlist.unlink()
+        for key in self.test:
+            self.scan(self.target, key).unlink()
+        path = self.run_bank()
+        before = fingerprint([path])
+        self.assertFalse((self.inputs / "test").exists())
+        self.assertEqual(self.calls, self.fits + [(self.target, self.held)])
+        for key in self.train:
+            self.check_query(key)
+        self.calls.clear()
+        self.args.resume = True
+        self.args.train_only = False
+        testlist.write_text("\n".join(self.test))
+        for key in self.test:
+            self.scan(self.target, key).write_bytes(b"fmri")
+        self.assertEqual(fingerprint([self.run_bank()]), before)
+        self.assertEqual(self.calls, [(self.target, self.test)])
+        for key in self.test:
+            self.check_query(key)
+
+    def test_changed_test_scan_does_not_invalidate_train_only(self):
+        self.run_bank()
+        self.args.resume = True
+        self.calls.clear()
+        self.scan(self.target, self.test[0]).write_bytes(b"new-scan")
+        self.args.train_only = True
+        self.run_bank()
+        self.assertFalse(self.calls)
+        self.args.train_only = False
+        with self.assertRaisesRegex(ValueError, "Changed inputs"):
+            self.run_bank()
+
+    def test_corrupt_query_write_never_publishes_ready_receipt(self):
+        with patch.object(g33, "_save_token"), self.assertRaisesRegex(OSError, "verification"):
+            self.run_bank()
+        self.assertFalse((self.inputs / "train/ready.json").exists())
+        self.args.resume = True
+        self.run_bank()
+        for key in self.train + self.test:
+            self.check_query(key)
+
+    def test_unexpected_cached_uid_rejected(self):
+        self.run_bank()
+        self.args.resume = True
+        (self.inputs / "train/queries/extra.npy").write_bytes(b"unknown")
+        with self.assertRaisesRegex(ValueError, "Unexpected G33 UID"):
+            self.run_bank()
 
     def test_changed_peer_reference_or_corrupt_bank_cannot_be_reused(self):
         path = self.run_bank()

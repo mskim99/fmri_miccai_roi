@@ -1,5 +1,4 @@
 # Optional mesh and image metrics, in addition to the core environment.
-trimesh>=4.4
 POT>=0.9
 scikit-image>=0.21
 lpips==0.1.4

@@ -1,179 +1,232 @@
-"""Convert test ROI profiles to TRELLIS conditions using the matching V4 decoder."""
+"""Export C, C-2 or C+D predictions from unseen fMRI queries only."""
 
-import json
+import hashlib
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 
-from preprocess import is_component, read_keys
-from train.g33_feat import TOKEN_SHAPE, _save_token, _valid_token, split_for_v4
+from preprocess import SYN, read_keys
+from train.g33_feat import TOKEN_SHAPE, _save_token
 from train.roi_masks import N_ROIS, ROI_NAMES
-from train.run_io import fingerprint, log_line, record_run, write_report
-from train.v4_targets import _read_array
+from train.run_io import VARIANTS, fingerprint, log_line, read_json, record_run, write_report
 
 
-def _read_json(path):
-    return json.loads(path.read_text(encoding="utf-8"))
+def load_decoder(weights, variant, step):
+    """Load the same variant-specific decoder bundle for prediction and generation."""
+    import torch
 
-
-def _subject_index(subjects, target):
-    """Use the training order even when predicting for a subset of subjects."""
+    ckpt = torch.load(weights, map_location="cpu", weights_only=True)
     if (
-        not isinstance(subjects, list)
-        or not all(isinstance(s, str) and is_component(s) and "," not in s for s in subjects)
-        or subjects != sorted(set(subjects))
-        or target not in subjects
+        variant not in VARIANTS
+        or not isinstance(ckpt, dict)
+        or ckpt.get("format") != "roi-prism-cd-v1"
+        or ckpt.get("variant") != variant
+        or ckpt.get("step") != step
+        or not {"flow", "lora"} <= ckpt.keys()
     ):
-        raise ValueError(f"Invalid shared V4 subject list or missing subject {target!r}.")
-    return subjects.index(target)
+        raise ValueError(f"Incompatible V4 decoder for {variant} step {step} at {weights}")
+    flow, lora = ckpt["flow"], ckpt["lora"]
+    if variant != "cd":
+        if flow is not None or lora is not None:
+            raise ValueError(f"Unexpected flow or LoRA in {variant} decoder at {weights}")
+    elif (
+        not isinstance(flow, dict)
+        or not {"model", "rank", "alpha"} <= flow.keys()
+        or not isinstance(lora, dict)
+        or not lora
+    ):
+        raise ValueError(f"Missing C+D flow metadata or LoRA adapters in {weights}")
+    network = ckpt.get("network")
+    if variant == "c2":
+        if (
+            not isinstance(network, dict)
+            or set(network) != {"width", "adapter_dim", "n_subjects", "clip_dim"}
+            or network["clip_dim"] is not None
+            or {"text", "classes"} & ckpt.keys()
+            or not {"bank", "subjects", "model"} <= ckpt.keys()
+        ):
+            raise ValueError(f"Invalid C-2 decoder metadata at {weights}")
+    elif "network" in ckpt and (not isinstance(network, dict) or network.get("clip_dim") is None):
+        raise ValueError(f"Missing CLIP dimension for {variant} decoder at {weights}")
+    return ckpt
 
 
 def verify_predictions(folder, weights, uids):
-    """Reject a partial export or mismatched generation inputs before loading TRELLIS."""
-    meta = _read_json(folder / "manifest.json")
-    ready = _read_json(folder / "ready.json")
-    decoder = weights.with_name(f"decoder_{meta['step']}.pt")
+    """Verify the complete ordered export and decoder before loading TRELLIS."""
+    uids = list(uids)
+    meta = read_json(folder / "manifest.json")
+    ready = read_json(folder / "ready.json")
     subject = folder.parents[1]
-    mode = meta.get("v4_mode", "individual")
-    shared = mode == "shared"
-    expected_v4 = subject.parent / "v4_shared" if shared else subject / "v4"
+    variant = meta.get("v4_mode")
     if (
-        meta["uids"] != uids
+        variant not in VARIANTS
         or meta["subject"] != subject.name
-        or mode not in ("individual", "shared")
-        or shared != folder.parent.name.startswith("shared_step_")
-        or weights.parent != expected_v4
-        or (
-            shared
-            and meta.get("subject_index") != _subject_index(meta.get("subjects"), subject.name)
-        )
-        or weights.name != f"ft_{meta['step']}.pt"
-        or meta["ft_hash"] != fingerprint([weights])
-        or meta["decoder"] != fingerprint([decoder])
+        or meta["run"] != folder.parent.name
+        or meta["uids"] != uids
+        or weights != subject.parent / variant / f"decoder_{meta['step']}.pt"
+        or meta["decoder"] != fingerprint([weights])
         or ready["manifest"] != fingerprint([folder / "manifest.json"])
+        or ready["analysis"] != fingerprint([folder / "analysis.npz"])
         or list(ready["tokens"]) != uids
+        or {p.stem for p in (folder / "tokens").glob("*.npy")} != set(uids)
         or any(ready["tokens"][u] != fingerprint([folder / "tokens" / f"{u}.npy"]) for u in uids)
     ):
-        raise ValueError(
-            f"Inconsistent V4 export at {folder}. Run v4-predict with matching weights."
-        )
+        raise ValueError(f"Inconsistent V4 export at {folder}. Run prediction again.")
 
 
-def _read_profile(folder, uid, k):
-    path = folder / f"{uid}.npy"
-    p = _read_array(path)
-    if p.shape != (N_ROIS, k) or p.dtype != np.float32 or not np.isfinite(p).all():
-        raise ValueError(f"Expected finite float32 [{N_ROIS},{k}] at {path}")
-    return p
-
-
-def predict(args, meta):
+def _export(args, folder, subject, sid, uids, queries, model, text, drop_roi):
     import torch
-    from train.v4_decoder import ROITokenDecoder
 
+    from train.v4_decoder import GLOBAL, PATCHES
+
+    tokens = folder / "tokens"
+    tokens.mkdir(exist_ok=True)
+    stale = {path.stem for path in tokens.glob("*.npy")} - set(uids)
+    if stale:
+        raise ValueError(f"Unexpected prediction UID in {tokens}: {min(stale)}")
+    ready = folder / "ready.json"
+    analysis = folder / "analysis.npz"
+    manifest = fingerprint([folder / "manifest.json"])
+    previous = read_json(ready) if ready.is_file() and args.resume else {}
+    done = {}
+    metadata = {"uids": uids, "roi_names": ROI_NAMES}
+    fields = {
+        "global_attn": (GLOBAL + 1, N_ROIS),
+        "patch_attn": (PATCHES, N_ROIS),
+    }
+    if text is not None:
+        metadata["classes"] = SYN
+        fields.update(sem_attn=(N_ROIS,), app_attn=(N_ROIS,), logits=(len(SYN),))
+    stats = {k: np.empty((len(uids), *shape), np.float32) for k, shape in fields.items()}
     if (
-        meta.get("format") != "g33-roi-v1"
-        or meta.get("source") != "roi"
-        or meta.get("roi_names") != list(ROI_NAMES)
-        or meta.get("subject") != args.subject
+        previous.get("manifest") == manifest
+        and list(previous.get("tokens", {})) == uids
+        and analysis.is_file()
+        and previous.get("analysis") == fingerprint([analysis])
     ):
-        raise ValueError("v4-predict needs the matching subject's six G33 ROI profiles.")
-    train = read_keys(args.data_root, "train")
-    ids = [key.split("/")[1] for key in train]
-    selected = set(split_for_v4(ids, meta["hold"])[0])
-    refs = [k for k in train if k.split("/")[1] in selected]
-    test = [key.split("/")[1] for key in read_keys(args.data_root, "test")]
-    if refs != meta["refs"] or set(ids).intersection(test):
-        raise ValueError("Inconsistent G33 reference order, holdout or overlapping test UIDs.")
-    uids = test[: args.limit or None]
-    weights = args.v4 / f"ft_{args.steps}.pt"
-    path = args.v4 / f"decoder_{args.steps}.pt"
-    log_line(f"[V4 PRED] {args.subject} | step {args.steps} | 시험 {len(uids)}개 | 체크포인트 확인")
-    expected = dict(
-        subject=args.subject,
-        step=args.steps,
-        refs=refs,
-        g33_hash=fingerprint([args.g33 / "manifest.json"]),
-        ft_hash=fingerprint([weights]),
-    )
-    ckpt = torch.load(path, map_location="cpu", weights_only=True)
-    shared = getattr(args, "v4_mode", "individual") == "shared"
-    if shared:
-        if ckpt.get("format") != "g33-roi-shared-decoder-v1":
-            raise ValueError(f"Expected shared V4 decoder at {path}. Check --v4-mode.")
-        subjects = ckpt.get("subjects")
-        index = _subject_index(subjects, args.subject)
-        hashes = ckpt.get("g33_hashes")
-        # Other subjects' profiles and manifests are not required for inference.
-        matches = (
-            isinstance(hashes, dict)
-            and set(hashes) == set(subjects)
-            and hashes[args.subject] == expected["g33_hash"]
-            and all(ckpt.get(k) == expected[k] for k in ("step", "refs", "ft_hash"))
-        )
-        expected.update(v4_mode="shared", subjects=subjects, subject_index=index)
-    else:
-        matches = ckpt.get("format") == "g33-roi-decoder-v1" and all(
-            ckpt.get(key) == value for key, value in expected.items()
-        )
-    if not matches:
-        raise ValueError(
-            f"V4 decoder does not match the G33 Bank, subject, --v4-mode or ft checkpoint at {path}"
-        )
-    profiles = args.g33 / "test/profiles"
-    record_run(
-        args.out,
+        with np.load(analysis, allow_pickle=False) as saved:
+            if set(saved.files) != metadata.keys() | fields.keys() or any(
+                not np.array_equal(saved[k], v) for k, v in metadata.items()
+            ):
+                raise ValueError(f"Inconsistent prediction metadata at {analysis}")
+            for name, dest in stats.items():
+                values = saved[name]
+                if (
+                    values.shape != dest.shape
+                    or values.dtype != dest.dtype
+                    or not np.isfinite(values).all()
+                ):
+                    raise ValueError(f"Invalid {name} at {analysis}")
+                dest[:] = values
+        for uid in uids:
+            path = tokens / f"{uid}.npy"
+            checksum = previous["tokens"].get(uid)
+            if checksum and path.is_file() and fingerprint([path]) == checksum:
+                done[uid] = checksum
+
+    todo = [i for i, uid in enumerate(uids) if uid not in done]
+    if not todo:
+        log_line(f"[V4 PRED] {subject} | 재사용 {len(uids)}개 | {folder}")
+        return
+    ready.unlink(missing_ok=True)
+    for start in range(0, len(todo), args.g33_bs):
+        indices = todo[start : start + args.g33_bs]
+        batch = torch.from_numpy(queries[indices]).to(args.device)
+        subjects = torch.full((len(indices),), sid, dtype=torch.long, device=args.device)
+        out = model(batch, subjects, drop_roi=drop_roi)
+        pred = out["tokens"].half().cpu().numpy()
+        if pred.shape != (len(indices), *TOKEN_SHAPE) or not np.isfinite(pred).all():
+            raise ValueError(f"Invalid V4 tokens for {subject}")
+        if text is not None:
+            # Both semantic predictions and checkpoint text prototypes are unit vectors.
+            out["logits"] = out["semantic"].float() @ text.T
+        for name, shape in fields.items():
+            values = out[name].float().cpu().numpy()
+            if values.shape != (len(indices), *shape) or not np.isfinite(values).all():
+                raise ValueError(f"Invalid {name} for {subject}")
+            stats[name][indices] = values
+        del out
+        for i, token in zip(indices, pred):
+            uid = uids[i]
+            path = tokens / f"{uid}.npy"
+            _save_token(path, token)
+            done[uid] = fingerprint([path])
+        log_line(f"[V4 PRED] {subject} | {len(done)}/{len(uids)}")
+
+    with TemporaryDirectory(dir=folder) as tmp:
+        staged = Path(tmp) / analysis.name
+        np.savez(staged, **metadata, **stats)
+        staged.replace(analysis)
+    write_report(
+        ready,
         {
-            **expected,
-            "uids": uids,
-            "decoder": fingerprint([path]),
-            "profiles": fingerprint(profiles / f"{uid}.npy" for uid in uids),
+            "manifest": manifest,
+            "analysis": fingerprint([analysis]),
+            "tokens": {uid: done[uid] for uid in uids},
         },
     )
-    folder = args.out / "tokens"
-    folder.mkdir(exist_ok=True)
-    ready = args.out / "ready.json"
-    manifest = fingerprint([args.out / "manifest.json"])
-    last = _read_json(ready) if ready.is_file() and args.resume else {}
-    previous = last.get("tokens", {}) if last.get("manifest") == manifest else {}
-    done, todo = {}, []
-    for uid in uids:
-        token = folder / f"{uid}.npy"
-        if (
-            args.resume
-            and uid in previous
-            and _valid_token(token)
-            and fingerprint([token]) == previous[uid]
+    log_line(
+        f"[V4 PRED] {subject} | 예측 {len(todo)}개 | 재사용 {len(uids) - len(todo)}개 | {folder}"
+    )
+
+
+def predict(args):
+    import torch
+
+    from train.g33_bank import load_bank, load_queries
+    from train.pipeline import run_dir
+    from train.v4_decoder import ROITokenDecoder
+
+    state, digest = load_bank(args)
+    weights = args.out / args.variant / f"decoder_{args.steps}.pt"
+    decoder = fingerprint([weights])
+    ckpt = load_decoder(weights, args.variant, args.steps)
+    if (
+        not {"bank", "subjects", "network", "model"} <= ckpt.keys()
+        or ckpt["bank"] != digest
+        or not set(args.subs) <= set(ckpt["subjects"]) <= set(state["subjects"])
+    ):
+        raise ValueError(f"Incompatible V4 decoder, bank or subjects at {weights}")
+    text = None
+    if args.variant != "c2":
+        if ckpt.get("classes") != SYN or not isinstance(ckpt.get("text"), torch.Tensor):
+            raise ValueError(f"Invalid CLIP classes or text prototypes at {weights}")
+        text = ckpt["text"].float()
+        if text.shape != (len(SYN), ckpt["network"]["clip_dim"]) or not torch.allclose(
+            text.norm(dim=-1), torch.ones(len(SYN)), atol=1e-4
         ):
-            done[uid] = previous[uid]
-        else:
-            todo.append(uid)
-    if todo:
-        if args.device == "cuda" and not torch.cuda.is_available():
-            raise ValueError("CUDA unavailable. Use v4-predict --device cpu or --g33-device cpu.")
-        model = ROITokenDecoder(
-            len(refs), width=ckpt["width"], n_subjects=len(subjects) if shared else 0
-        )
-        model.load_state_dict(ckpt["model"], strict=True)
-        model.eval().requires_grad_(False).to(args.device)
-        with torch.inference_mode():
-            for start in range(0, len(todo), args.bs):
-                batch = todo[start : start + args.bs]
-                inputs = np.stack([_read_profile(profiles, uid, len(refs)) for uid in batch])
-                profiles_batch = torch.from_numpy(inputs).to(args.device)
-                if shared:
-                    subject_ids = torch.full(
-                        (len(batch),), index, dtype=torch.long, device=profiles_batch.device
-                    )
-                    tokens = model(profiles_batch, subject_ids)
-                else:
-                    tokens = model(profiles_batch)
-                tokens = tokens.half().cpu().numpy()
-                if tokens.shape != (len(batch), *TOKEN_SHAPE) or not np.isfinite(tokens).all():
-                    raise ValueError(f"Invalid V4 prediction for {batch}")
-                for uid, token in zip(batch, tokens):
-                    dest = folder / f"{uid}.npy"
-                    _save_token(dest, token)
-                    done[uid] = fingerprint([dest])
-                log_line(f"[V4 PRED] {args.subject} | 조건 토큰 {len(done)}/{len(uids)}")
-    write_report(ready, {"manifest": manifest, "tokens": {u: done[u] for u in uids}})
-    log_line(f"[V4 PRED] 예측 {len(todo)}개 | 재사용 {len(uids) - len(todo)}개 | {folder}")
+            raise ValueError(f"Invalid text prototypes at {weights}")
+        text = text.to(args.device)
+    uids = [key.split("/")[1] for key in read_keys(args.data_root, "test")]
+    if set(uids).intersection(key.split("/")[1] for key in state["refs"]):
+        raise ValueError("Test UIDs overlap the G33 reference bank.")
+    uids = uids[: args.limit or None]
+    drop_roi = ROI_NAMES.index(args.drop_roi) if args.drop_roi is not None else None
+    model = ROITokenDecoder(state["bank_h"], state["bank_ok"], **ckpt["network"])
+    model.load_state_dict(ckpt["model"], strict=True)
+    del ckpt
+    model.eval().requires_grad_(False).to(args.device)
+
+    with torch.inference_mode():
+        for subject in args.subs:
+            # Subject indices are relative to all bank peers, even for subset inference.
+            sid = state["subjects"].index(subject)
+            queries = load_queries(args.out / subject / "g33", subject, state, digest, "test", uids)
+            folder = run_dir(args, subject) / "pred"
+            record_run(
+                folder,
+                {
+                    "v4_mode": args.variant,
+                    "run": folder.parent.name,
+                    "subject": subject,
+                    "subject_index": sid,
+                    "step": args.steps,
+                    "uids": uids,
+                    "decoder": decoder,
+                    "bank": digest,
+                    "drop_roi": args.drop_roi,
+                    "queries": hashlib.sha256(queries).hexdigest(),
+                },
+            )
+            _export(args, folder, subject, sid, uids, queries, model, text, drop_roi)

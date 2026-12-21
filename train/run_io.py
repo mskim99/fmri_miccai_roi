@@ -8,6 +8,21 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 
+VARIANTS = ("cd", "c", "c2")
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def run_path(root, sub, mode, step, drop_roi=None, *, limit=0):
+    prefix = "" if mode == "individual" else f"{mode}_"
+    suffix = f"_drop_{drop_roi}" if drop_roi else ""
+    if limit:
+        suffix += f"_n{limit}"
+    return root / sub / f"{prefix}step_{step}{suffix}"
+
+
 def write_report(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
@@ -34,9 +49,7 @@ def record_run(root, settings):
     """Allow interrupted runs to resume only when their inputs still match."""
     path = root / "manifest.json"
     if path.is_file():
-        if json.loads(path.read_text(encoding="utf-8")) != json.loads(
-            json.dumps(settings, default=str)
-        ):
+        if read_json(path) != json.loads(json.dumps(settings, default=str)):
             raise ValueError(
                 f"Changed inputs for {root}. Choose a different --out to keep prior results."
             )

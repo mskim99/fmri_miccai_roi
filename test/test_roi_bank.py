@@ -1,94 +1,106 @@
-"""Small CPU tests for the ROI reference bank. No dataset or checkpoints."""
+"""Check the fixed Bank and its derivatives against explicit Pearson matrices."""
 
 import unittest
 
 import torch
 
-from train.roi_bank import roi_match, update_roi_bank
+from train.roi_bank import FixedROIBank
 
 
-class ROIBankTests(unittest.TestCase):
+def explicit_profile(q, bank, ok, subjects, excluded):
+    """Reference implementation physically removes the excluded columns."""
+    result = q.new_zeros(q.size(0), q.size(1), bank.size(1))
+    for b, s in enumerate(subjects):
+        keep = ok.all(0) & (torch.arange(bank.size(1)) != excluded[b])
+        for r in range(q.size(1)):
+            refs = bank[:, keep, r]
+            logits = torch.corrcoef(torch.cat((q[b, r][None], refs[s])))[0, 1:]
+            matrices = torch.stack([torch.corrcoef(x) for x in refs])
+            sim = matrices[s]
+            if len(matrices) > 1:
+                sim = sim - matrices[torch.arange(len(matrices)) != s].mean(0)
+            result[b, r, keep] = logits.softmax(dim=-1) @ sim
+    return result
+
+
+class FixedROIBankTests(unittest.TestCase):
     def setUp(self):
         torch.manual_seed(19)
         self.q = torch.randn(4, 6, 8, requires_grad=True)
-        self.bank = torch.randn(3, 7, 6, 8)
+        self.bank = torch.randn(3, 7, 6, 8, requires_grad=True)
         self.ok = torch.ones(3, 7, dtype=torch.bool)
         self.ok[1, 2] = False
         self.s = torch.tensor([2, 0, 1, 0])
         self.idx = torch.tensor([1, 4, 6, -1])
 
-    def test_explicit_pearson_matrices_and_exclusion(self):
-        p, stats = roi_match(self.q, self.bank, self.ok, self.s, self.idx)
-        self.assertEqual(p.shape, (4, 6, 7))
-        w = stats["roi_weights"]
-        torch.testing.assert_close(w.sum(-1), torch.ones(4, 6))
-        self.assertEqual(stats["bank_w_ent_b"].shape, (4,))
-        self.assertEqual(stats["bank_w_max_b"].shape, (4,))
-        for b, s in enumerate(self.s):
-            keep = self.ok.all(0) & (torch.arange(7) != self.idx[b])
-            self.assertEqual(w[b, :, ~keep].count_nonzero().item(), 0)
-            self.assertEqual(p[b, :, ~keep].count_nonzero().item(), 0)
-            for r in range(6):
-                rows = self.bank[:, keep, r]
-                logits = torch.corrcoef(torch.cat([self.q[b, r][None], rows[s]]))[0, 1:]
-                weights = logits.softmax(0)
-                sims = torch.stack([torch.corrcoef(x) for x in rows])
-                delta = sims[s] - sims[torch.arange(3) != s].mean(0)
-                torch.testing.assert_close(w[b, r, keep], weights)
-                torch.testing.assert_close(p[b, r, keep], weights @ delta)
+    def test_both_paths_match_explicit_profiles_and_gradients(self):
+        expected = explicit_profile(self.q, self.bank.detach(), self.ok, self.s, self.idx)
+        direction = torch.randn_like(expected)
+        expected_grad = torch.autograd.grad(expected, self.q, direction)[0]
+        self.assertGreater(expected_grad.abs().sum(), 0)
+        for limit in (0, 1 << 20):
+            with self.subTest(max_gram_bytes=limit):
+                layer = FixedROIBank(self.bank, self.ok, max_gram_bytes=limit)
+                self.assertEqual(layer.contrast is None, limit == 0)
+                self.assertFalse(layer.state_dict())
+                self.assertFalse(list(layer.parameters()))
+                with torch.autocast("cpu", dtype=torch.bfloat16):
+                    result = layer(self.q, self.s, self.idx)
+                self.assertEqual(result.dtype, torch.float32)
+                torch.testing.assert_close(result, expected, atol=2e-6, rtol=1e-4)
+                grad, frozen = torch.autograd.grad(
+                    result, (self.q, self.bank), direction, allow_unused=True
+                )
+                torch.testing.assert_close(grad, expected_grad, atol=2e-6, rtol=1e-4)
+                self.assertIsNone(frozen)
 
-    def test_invalid_and_own_columns_cannot_influence_output(self):
-        p, _ = roi_match(self.q[:1], self.bank, self.ok, self.s[:1], self.idx[:1])
-        self.bank[:, 1] *= -100
-        self.bank[:, 2] = torch.nan
-        changed, _ = roi_match(self.q[:1], self.bank, self.ok, self.s[:1], self.idx[:1])
-        torch.testing.assert_close(p, changed)
+    def test_excluded_rows_cannot_influence_output(self):
+        original = FixedROIBank(self.bank, self.ok)
+        args = self.q[:1], self.s[:1], self.idx[:1]
+        expected = original(*args)
+        changed = self.bank.detach().clone()
+        changed[:, 1] *= -100  # Excluded in every peer, on both axes.
+        changed[:, 2] = torch.nan  # Missing from one subject.
+        actual = FixedROIBank(changed, self.ok)(*args)
+        self.assertEqual(actual[..., [1, 2]].count_nonzero(), 0)
+        torch.testing.assert_close(actual, expected)
+        # The fixed Bank must not be aliased by the caller's mutable tensors.
+        with torch.no_grad():
+            self.bank.zero_()
+            self.ok.fill_(False)
+        torch.testing.assert_close(original(*args), expected)
 
-    def test_backward_survives_ema_and_has_no_bank_gradient(self):
-        self.bank.requires_grad_()
-        before = self.bank.detach().clone()
-        with torch.autocast("cpu", dtype=torch.bfloat16):
-            p, _ = roi_match(self.q, self.bank, self.ok, self.s, self.idx)
-        self.assertEqual(p.dtype, torch.float32)
-        torch.testing.assert_close(self.bank, before)
-        update_roi_bank(self.bank, self.ok, self.q, self.s, self.idx, 0.8)
-        p.square().sum().backward()
-        self.assertIsNone(self.bank.grad)
-        self.assertTrue(self.q.grad.isfinite().all())
-        self.assertGreater(self.q.grad.abs().sum().item(), 0)
-        for i in range(3):
-            key = self.s[i], self.idx[i]
-            before[key] = 0.8 * before[key] + 0.2 * self.q[i].detach()
-        torch.testing.assert_close(self.bank, before)
+    def test_one_subject_and_unseen_objects(self):
+        subjects = torch.zeros_like(self.s)
+        unseen = torch.full_like(self.idx, -1)
+        bank = FixedROIBank(self.bank[:1], self.ok[:1])
+        p = bank(self.q, subjects)
+        torch.testing.assert_close(p, bank(self.q, subjects, unseen))
+        expected = explicit_profile(self.q, self.bank[:1], self.ok[:1], subjects, unseen)
+        torch.testing.assert_close(p, expected, atol=2e-6, rtol=1e-4)
 
-    def test_single_subject_and_unknown_ids(self):
-        p, stats = roi_match(self.q, self.bank[:1], self.ok[:1], self.s * 0)
-        q, _ = roi_match(self.q, self.bank[:1], self.ok[:1], self.s * 0, self.idx * 0 - 1)
-        torch.testing.assert_close(p, q)
-        expected = stats["roi_weights"][0, 3] @ torch.corrcoef(self.bank[0, :, 3])
-        torch.testing.assert_close(p[0, 3], expected)
-        before = self.bank.clone()
-        update_roi_bank(self.bank, self.ok, self.q, self.s, None, 0.9)
-        update_roi_bank(self.bank, self.ok, self.q, self.s, self.idx * 0 - 1, 0.9)
-        torch.testing.assert_close(self.bank, before)
-
-    def test_new_and_repeated_observations(self):
-        idx = torch.tensor([2, 1, 2, 1])
-        subj = torch.tensor([1, 0, 1, 0])
-        prev = self.bank[0, 1].clone()
-        update_roi_bank(self.bank, self.ok, self.q, subj, idx, 0.75)
-        torch.testing.assert_close(self.bank[1, 2], self.q[[0, 2]].mean(0))
-        torch.testing.assert_close(self.bank[0, 1], 0.75 * prev + 0.25 * self.q[[1, 3]].mean(0))
-        self.assertTrue(self.ok.all())
-
-    def test_safety_checks_and_constant_features(self):
-        p, _ = roi_match(self.q * 0, self.bank * 0, self.ok, self.s, self.idx)
-        torch.testing.assert_close(p, torch.zeros_like(p))
-        with self.assertRaisesRegex(ValueError, "reference index"):
-            roi_match(self.q, self.bank, self.ok, self.s, self.idx + 1)
-        self.ok[0, 1:] = False
-        with self.assertRaisesRegex(ValueError, "two shared"):
-            roi_match(self.q, self.bank, self.ok, self.s, self.idx)
+    def test_safety_checks(self):
+        bank = FixedROIBank(self.bank, self.ok)
+        for bad_ids, bad_refs in (
+            (self.s.float(), self.idx),
+            (self.s[1:], self.idx),
+            (self.s - 1, self.idx),
+            (self.s + 1, self.idx),
+            (self.s, self.idx + 1),
+            (self.s, self.idx - 1),
+            (self.s, self.idx.float()),
+        ):
+            with self.assertRaises(ValueError):
+                bank(self.q, bad_ids, bad_refs)
+        with self.assertRaises(ValueError):
+            bank(self.q[:, :-1], self.s)
+        with self.assertRaises(ValueError):
+            FixedROIBank(self.bank, self.ok.int())
+        with self.assertRaisesRegex(ValueError, "Non-finite"):
+            FixedROIBank(self.bank * torch.nan, self.ok)
+        self.ok[0, 3:] = False
+        with self.assertRaisesRegex(ValueError, "shared training"):
+            FixedROIBank(self.bank, self.ok)
 
 
 if __name__ == "__main__":

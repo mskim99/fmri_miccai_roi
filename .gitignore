@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.pytest_cache/
+outputs/
+reports/
+*.pt
+*.pth
+*.ckpt

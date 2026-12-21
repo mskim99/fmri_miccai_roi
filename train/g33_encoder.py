@@ -12,8 +12,8 @@ from train.model import _read_encoder, autocast
 from train.roi_layers import encode_roi_frames
 from train.roi_masks import (
     PATCH,
-    P,
     ROI_NAMES,
+    P,
     fit_mask,
     load_masks,
     patch_mean,
@@ -45,7 +45,8 @@ def mask_for_subject(args, subject, refs):
     if not is_component(subject):
         raise ValueError("Expected one G33 subject")
     train = read_keys(args.data_root, "train")
-    _exclude_test(args.data_root, [key.split("/")[1] for key in train])
+    if (args.data_root / "annotations/core_test_list.txt").is_file():
+        _exclude_test(args.data_root, [key.split("/")[1] for key in train])
     if not refs or len(set(refs)) != len(refs) or not set(refs) <= set(train):
         raise ValueError("G33 mask requires distinct core_train keys")
     dest = args.bank_dir / "masks" / f"{subject}.npz"
@@ -88,11 +89,15 @@ def mask_for_subject(args, subject, refs):
                 "G33 ROI needs subject-aligned atlas priors or precomputed soft ROI masks."
             )
         if staged.exists():
+            # Reopen and verify identity, fit columns, and exact mask before publishing.
+            if not np.array_equal(_prefit(staged, subject, train, refs), mask):
+                raise OSError(f"ROI mask write verification failed for {subject}")
             staged.replace(dest)
     print(f"[G33 ROI] {subject} | 고정 마스크 {mask.shape} | {dest}", flush=True)
     return torch.from_numpy(mask)
 
 
+@torch.inference_mode()
 def encode_batches(args, subject, encoder_path, mask, keys):
     """Yield [batch, ROI, channel] centered unit descriptors in the requested order."""
     if not is_component(subject) or args.bs < 1 or args.log_every < 1:
