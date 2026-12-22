@@ -191,12 +191,16 @@ class CDIntegrationTests(unittest.TestCase):
 
     def checkpoint(self):
         ckpt = torch.load(self.training / f"decoder_{self.args.steps}.pt", weights_only=True)
-        self.assertEqual(ckpt["format"], "roi-prism-cd-v1")
+        manifest = json.loads((self.training / "manifest.json").read_text())
+        self.assertEqual(ckpt["format"], "roi-prism-v14-v1")
         self.assertEqual(ckpt["variant"], self.args.variant)
         self.assertEqual(ckpt["step"], self.args.steps)
         self.assertEqual(ckpt["subjects"], self.args.subs)
         self.assertEqual(ckpt["network"]["n_subjects"], len(self.args.peers))
         state = torch.load(self.training / "state_latest.pt", weights_only=True)
+        for key in ("format", "network", "bank", "variant", "subjects", "flow"):
+            self.assertEqual(ckpt[key], manifest[key])
+            self.assertEqual(state[key], manifest[key])
         self.assertEqual(state["sampler"]["drawn"], 6 * self.args.steps)
         self.assertTrue(state["optimizer"]["state"])
         torch.testing.assert_close(state["model"], ckpt["model"], rtol=0, atol=0)
@@ -222,7 +226,6 @@ class CDIntegrationTests(unittest.TestCase):
         if self.args.variant == "c2":
             self.assertIsNone(ckpt["network"]["clip_dim"])
             self.assertTrue({"text", "classes"}.isdisjoint(ckpt))
-            manifest = json.loads((self.training / "manifest.json").read_text())
             self.assertTrue(
                 {"clip", "sem_weight", "app_weight", "logit_scale", "zgt"}.isdisjoint(manifest)
             )
@@ -255,6 +258,7 @@ class CDIntegrationTests(unittest.TestCase):
         meta = json.loads((folder / "manifest.json").read_text())
         self.assertEqual(meta["subject_index"], a.peers.index(subject))
         self.assertEqual(meta["v4_mode"], a.variant)
+        self.assertEqual(meta["decoder_format"], "roi-prism-v14-v1")
         with np.load(folder / "analysis.npz", allow_pickle=False) as z:
             self.assertEqual(list(z["uids"]), self.test_uids)
             self.assertEqual(list(z["roi_names"]), list(ROI_NAMES))
@@ -354,6 +358,24 @@ class CDIntegrationTests(unittest.TestCase):
             predict(a)
             ablated = self.check_predictions(subject)
             self.assertFalse(np.array_equal(full, ablated))
+
+    def test_pre_v14_run_rejected_before_reading_bank_or_targets(self):
+        self.build_fixture("c")
+        self.training.mkdir(parents=True)
+        (self.training / "manifest.json").write_text('{"format": "roi-prism-cd-v1"}')
+        self.args.resume = True
+        with patch("train.v4_train.load_bank", side_effect=AssertionError("Bank accessed")):
+            with self.assertRaisesRegex(ValueError, "fresh --out"):
+                train(self.args)
+
+    def test_legacy_resume_rejected_before_loading_parameters(self):
+        from train.v4_train import _restore
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            torch.save({"format": "roi-prism-cd-v1"}, root / "state_latest.pt")
+            with self.assertRaisesRegex(ValueError, "pre-V14"):
+                _restore(root, SimpleNamespace(resume=True), None, None, None, None, False)
 
     def test_masked_member_still_trains_c_and_never_enters_flow(self):
         from train.v4_train import METRICS, _loss, _Targets, flow_loss, load_bank

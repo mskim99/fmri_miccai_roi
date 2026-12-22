@@ -57,7 +57,7 @@ g33:
     def test_migration_and_paths(self):
         a, plan = self.args(pipeline.CHAIN, "--to-stage", "v4")
         self.assertEqual(plan, ["g33", "clip", "dino", "shapes", "v4"])
-        self.assertEqual(a.out, self.base / "outputs/roi_prism_cd")
+        self.assertEqual(a.out, self.base / "outputs/roi_prism_v14")
         self.assertEqual(a.hold, 0.1)
         self.assertEqual(a.bs * a.accum * a.steps // len(a.subs), 32000)
         self.assertEqual(a.save_every, 500)
@@ -96,7 +96,7 @@ trellis:
         self.assertEqual(a.bs * a.accum, 24)
         self.assertEqual(a.reuse_bank, self.old / "roi_bank")
         self.assertEqual(a.reuse_clip, self.old / "clip/targets.pt")
-        self.assertEqual(a.out, self.base / "outputs/roi_prism_cd")
+        self.assertEqual(a.out, self.base / "outputs/roi_prism_v14")
         self.assertEqual(plan, ["g33", "clip", "dino", "shapes", "v4", "v4-predict", "gen", "a12"])
         b = pipeline._restore_args(json.loads(json.dumps(vars(a), default=str)))
         for key in ("reuse_clip", "reuse_bank", "voxels", "gt_mesh"):
@@ -283,6 +283,43 @@ method_cd:
         with self.assertRaisesRegex(ValueError, "preprocessing changed"):
             pipeline._dino(a)
 
+    def test_v14_reuse_skips_raw_input_configuration(self):
+        fresh = self.base / "v14"
+        source = self.base / "v13"
+        args = ["--reuse-g33", str(source), "--out", str(fresh), "--variant", "c"]
+        a, plan = self.args(pipeline.CHAIN, "--to-stage", "v4", *args)
+        self.assertEqual(plan, ["g33", "clip", "dino", "v4"])
+        self.assertTrue(a.dino_read_only)
+        self.assertFalse(hasattr(a, "encoders"))
+        self.assertEqual(a.decoder_width, 256)
+        self.assertEqual(a.out, fresh)
+        restored = pipeline._restore_args(json.loads(json.dumps(vars(a), default=str)))
+        with patch("train.g33_bank.reuse_g33") as reuse, patch("train.g33_bank.run_g33") as build:
+            pipeline._worker("g33", restored)
+            reuse.assert_called_once_with(restored, source)
+            build.assert_not_called()
+        b, plan = self.args("v4", *args)
+        self.assertTrue(b.train_only)
+        self.assertEqual(plan[0], "g33")
+        with self.assertRaisesRegex(ValueError, "separate"):
+            self.args("g33", "--reuse-g33", str(fresh), "--out", str(fresh))
+        with self.assertRaisesRegex(ValueError, "only one"):
+            self.args(pipeline.CHAIN, *args, "--reuse-bank", str(self.base / "roi_bank"))
+        self.assertFalse(fresh.exists())
+
+    def test_v14_yaml_reuse_and_no_training_on_generation(self):
+        self.cfg.write_text(self.cfg.read_text() + f"  reuse_g33: {self.base}/cache\n")
+        a, plan = self.args(pipeline.CHAIN, "--from-stage", "gen")
+        self.assertEqual(plan, ["v4-predict", "gen", "a12"])
+        a, plan = self.args(
+            pipeline.CHAIN, "--from-stage", "gen", "--reuse-g33", str(self.base / "cache")
+        )
+        self.assertEqual(plan, ["g33", "v4-predict", "gen", "a12"])
+        a, plan = self.args(pipeline.CHAIN, "--to-stage", "v4", "--decoder-width", "128")
+        self.assertEqual(a.reuse_g33, self.base / "cache")
+        self.assertEqual(a.decoder_width, 128)
+        self.assertTrue(a.dino_read_only)
+
     def test_generation_contract(self):
         a, _ = self.args("gen", "--steps", "3", "--subs", "sub-0006")
         s = a.subs[0]
@@ -302,6 +339,7 @@ method_cd:
                 subject=s,
                 step=3,
                 v4_mode="cd",
+                decoder_format="roi-prism-v14-v1",
                 uids=uids,
                 decoder=fingerprint([ckpt]),
                 run=run.name,

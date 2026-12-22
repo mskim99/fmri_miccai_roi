@@ -184,6 +184,24 @@ class ClipTargetsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "vectors"):
             prepare_clip(self.args)
 
+    def test_v143_offline_cache_checks_model_split_and_view(self):
+        a = self.args
+        cached = prepare_clip(a)
+        original = cached.read_bytes()
+        a.frames.rename(a.frames.with_name("offline"))
+        a.variant, a.reuse_clip, a.out = "v143", cached, a.out.with_name("v143")
+        with patch.dict(sys.modules, {"open_clip": None}):
+            path = prepare_clip(a)
+            self.assertEqual(load_clip(path, self.train, self.val)["uids"], self.train + self.val)
+            self.assertEqual(cached.read_bytes(), original)
+            for name, invalid in (("clip_model", "changed"), ("view", 4), ("hold", 0)):
+                with self.subTest(name=name), patch.object(a, name, invalid):
+                    with self.assertRaisesRegex(ValueError, "Changed CLIP inputs"):
+                        prepare_clip(a)
+            a.variant = "c"
+            with self.assertRaisesRegex(FileNotFoundError, "Missing CLIP target image"):
+                prepare_clip(a)
+
     def test_no_holdout_and_singleton(self):
         self.args.hold = 0
         path = prepare_clip(self.args)

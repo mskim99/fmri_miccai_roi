@@ -5,7 +5,7 @@ paths:
   workspace: ~/fmri_prism_work
   data: /data/jionkim/fMRI-Shape
   targets: /data/jionkim/shape_targets
-  outputs: /data/jionkim/fmri_outputs/clip_frozen_roi_dino
+  outputs: /data/jionkim/fmri_outputs/clip_roi_dino_lora
   default_encoder: /data/jionkim/ukb_encoder.pt
   encoder: null                 # 공통 .pt
   encoders: null                # 피험자별 sub01_encoder.pt 등의 폴더
@@ -63,7 +63,7 @@ method_a:
 
 method_cd:
   variant: cd
-  out: /data/jionkim/fmri_outputs/clip_frozen_roi_dino
+  # out: /data/jionkim/fmri_outputs/roi_v14
 
   subjects: [sub-0001, sub-0006, sub-0007]
   gpu: 0
@@ -86,6 +86,10 @@ method_cd:
 
   grad_ckpt: true
   bf16: true
+
+v144b:
+  # out: /data/jionkim/fmri_outputs/clip_roi_dino_v143
+  clip_rank: 8
 
 trellis:
   image_model: /data/jionkim/TRELLIS/TRELLIS-image-large

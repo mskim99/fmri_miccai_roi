@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ROI-Prism v13.3 C-2, C and C+D. Evaluate saved results separately with evaluate_v4.py."""
+"""ROI-Prism V14-4B, V14-3, C-2, C and C+D. Score saved results separately with evaluate_v4.py."""
 
 from __future__ import annotations
 
@@ -16,7 +16,8 @@ from train.run_io import VARIANTS
 DEFAULT = Path(__file__).resolve().with_name("mind3d_pp.yaml")
 # Shipped defaults are independent of both local YAML edits and deployment of extra files.
 # Keep interpolations unresolved until after the selected server YAML has been merged.
-_CONFIG_VERSION = "v13.3"
+_CONFIG_VERSION = "v14.4B"
+_V143_OPTIONS = ("branch_steps", "geometry_steps", "decoder_rank")
 _CLIP_LOSSES = ("logit_scale", "sem_weight", "app_weight")
 _FLOW_OPTIONS = ("flow_weight", "flow_lr", "rank", "alpha", "tok_noise", "p_uncond")
 _DEFAULT_YAML = """\
@@ -42,15 +43,26 @@ g33:
   mask_tau: 1.0
   peers: []
   dino: ${paths.targets}/dino
+  reuse_g33: null
+  dino_read_only: false
   reuse_bank: null
 clip:
   model: ViT-H-14
   pretrained: laion2b_s32b_b79k
   batch_size: 16
   reuse: null
+v144b:
+  out: ${paths.outputs}/clip_roi_dino_v144b
+  clip_rank: 8
+v143:
+  out: ${paths.outputs}/clip_roi_dino_v143
+  branch_steps: 1000
+  geometry_steps: 2000
+  clip_rank: 8
+  decoder_rank: 8
 method_cd:
   variant: cd
-  out: ${paths.outputs}/roi_prism_cd
+  out: ${paths.outputs}/roi_prism_v14
   subjects:
   - sub-0001
   - sub-0006
@@ -65,7 +77,7 @@ method_cd:
   val_every: 250
   log_every: 50
   save_every: 500
-  decoder_width: 128
+  decoder_width: 256
   adapter_dim: 32
   decoder_lr: 0.0003
   logit_scale: 10.0
@@ -133,16 +145,18 @@ def csv_option(values):
 
 
 def _read_config(path):
-    """An empty C+D section or output field should inherit its default."""
+    """An empty experiment section or output field should inherit its default."""
     config = OmegaConf.load(path)
     if not OmegaConf.is_dict(config):
         raise ValueError(f"Expected a YAML mapping in {path}")
-    if "method_cd" in config or OmegaConf.is_missing(config, "method_cd"):
-        section = config.get("method_cd")
+    for name in ("method_cd", "v143", "v144b"):
+        if name not in config and not OmegaConf.is_missing(config, name):
+            continue
+        section = config.get(name)
         if section is None:
-            del config["method_cd"]
+            del config[name]
         elif not OmegaConf.is_dict(section):
-            raise ValueError(f"Expected a YAML mapping for method_cd in {path}")
+            raise ValueError(f"Expected a YAML mapping for {name} in {path}")
         elif "out" in section or OmegaConf.is_missing(section, "out"):
             # Inspect raw values so interpolation uses the merged paths, not this layer.
             raw = OmegaConf.to_container(section, resolve=False)["out"]
@@ -152,7 +166,7 @@ def _read_config(path):
 
 
 class Settings:
-    """Keep v11/v12 paths and cohorts separate from the v13 optimization settings."""
+    """Keep v11/v12 paths and cohorts separate from the v14 optimization settings."""
 
     def __init__(self, config=DEFAULT):
         self.source = optional_path(config or DEFAULT)
@@ -174,7 +188,7 @@ class Settings:
             if section == "v4" and old.get("voxels") and "voxels" not in supplied:
                 cfg.method_cd.voxels = old.voxels
         if cfg.method_cd.variant not in VARIANTS:
-            raise ValueError("method_cd.variant must be c2, c or cd")
+            raise ValueError(f"method_cd.variant must be one of {VARIANTS}")
         if (
             not cfg.g33.roi_masks
             and not cfg.g33.atlas_dir
@@ -186,6 +200,13 @@ class Settings:
             cfg.g33.reuse_bank = None
         self.config = cfg
         self.data = optional_path(cfg.paths.data)
+
+    def output_root(self, mode=None):
+        """Use one default path for preprocessing, training, generation and scoring."""
+        if mode in (None, "auto"):
+            mode = self.config.method_cd.variant
+        section = self.config[mode] if mode in ("v143", "v144b") else self.config.method_cd
+        return optional_path(section.out)
 
 
 def _options(argv):
@@ -210,13 +231,13 @@ def _options(argv):
     p = argparse.ArgumentParser(description=__doc__, parents=[first])
     sub = p.add_subparsers(dest="command", required=True)
     commands = {
-        CHAIN: "G33 → DINO (+ CLIP for C/CD, shapes for CD) → V4 → prediction → TRELLIS → A12",
+        CHAIN: "G33 → DINO (+ CLIP for C/CD/V14-3, shapes for CD) → V4 → prediction → TRELLIS → A12",
         "g33": "Build or reuse the frozen ROI Bank and cache queries",
         "clip": "Cache training-image and category-text embeddings",
         "dino": "Cache missing training-split DINOv2 targets",
         "shapes": "Prepare 3D shape targets for D from training objects only",
-        "v4": "Fit C-2 (DINO only), C or C+D",
-        "v4-predict": "Predict from a saved C-2, C or C+D decoder and test fMRI",
+        "v4": "Fit V14-4B (semantic and DINO), V14-3, C-2, C or C+D",
+        "v4-predict": "Predict from a saved decoder and test fMRI",
         "gen": "Generate GLBs from an existing prediction export",
         "a12": "Correct brightness and render original and corrected views",
         "frames": "Extract stimulus frames into paths.targets/frames",
@@ -245,7 +266,7 @@ def _options(argv):
             continue
         if name not in ("gen", "a12"):
             q.add_argument("--device", help="cpu, cuda or cuda:N")
-        q.add_argument("--out", type=Path, help="v13 experiment root")
+        q.add_argument("--out", type=Path, help="V14 experiment root")
         q.add_argument("--resume", action="store_true")
         if name not in ("clip", "dino", "shapes"):
             q.add_argument("--subs", "--subject", default=csv_option(v.subjects))
@@ -255,15 +276,19 @@ def _options(argv):
         if name in (CHAIN, "v4-predict", "gen", "a12"):
             q.add_argument("--drop-roi", type=str.upper, choices=ROI_NAMES)
             q.add_argument("--limit", type=int, default=0, help="Limit test predictions only")
-        if name in (CHAIN, "v4-predict", "v4", "gen", "a12"):
+        if name != "shapes":
+            aliases = ("--mode",) if name in ("v4-predict", "gen", "a12") else ()
             q.add_argument(
                 "--variant",
+                *aliases,
                 choices=VARIANTS,
                 default=v.variant,
-                help="c2: ROI to DINO | c: add CLIP heads | cd: add CLIP heads and D flow",
+                help="v144b: semantic FiLM + DINO | v143: independent CLIP block tuning | c2: ROI to DINO | "
+                "c: add CLIP heads | cd: add CLIP heads and D flow",
             )
+        if name in (CHAIN, "v4-predict", "v4", "gen", "a12"):
             q.add_argument("--steps", type=int, default=v.steps)
-        if name in (CHAIN, "g33", "v4", "clip", "a12", "shapes"):
+        if name in (CHAIN, "g33", "v4", "v4-predict", "clip", "a12", "shapes"):
             q.add_argument("--hold", type=float, default=v.hold)
         if name in (CHAIN, "g33", "clip", "v4"):
             q.add_argument(
@@ -275,18 +300,31 @@ def _options(argv):
             q.add_argument("--log-every", type=int, default=v.log_every)
         if name in (CHAIN, "g33", "v4-predict"):
             q.add_argument("--g33-bs", type=int, default=v.g33_bs)
+        if name in (CHAIN, "g33", "v4", "v4-predict"):
+            q.add_argument("--peers", default=csv_option(c.g33.peers or []))
+            q.add_argument(
+                "--reuse-g33",
+                type=Path,
+                help="Existing experiment root containing roi_bank and subject G33 queries. "
+                "Verify and copy without encoding. Also require complete DINO files.",
+            )
         if name in (CHAIN, "g33"):
             masks = q.add_mutually_exclusive_group()
             masks.add_argument("--atlas-dir", type=Path)
             masks.add_argument("--roi-masks", type=Path)
-            q.add_argument("--peers", default=csv_option(c.g33.peers or []))
             q.add_argument("--g33-encoder", default=c.g33.encoder)
             q.add_argument("--mask-tau", type=float, default=c.g33.mask_tau)
-            q.add_argument("--reuse-bank", type=Path, default=optional_path(c.g33.reuse_bank))
+            q.add_argument("--reuse-bank", type=Path)
             if name == "g33":
                 q.add_argument("--train-only", action="store_true")
         if name in (CHAIN, "dino", "v4"):
             q.add_argument("--dino", type=Path, default=optional_path(c.g33.dino))
+            q.add_argument(
+                "--dino-read-only",
+                action="store_true",
+                default=c.g33.dino_read_only,
+                help="Validate the existing DINO cache without writing or extracting.",
+            )
         if name in (CHAIN, "clip", "v4"):
             q.add_argument("--reuse-clip", type=Path)
             q.add_argument("--clip-model")
@@ -303,6 +341,9 @@ def _options(argv):
                 help="Mask D only on unreadable ShapeNet OBJ members and log affected UIDs",
             )
         if name in (CHAIN, "v4"):
+            q.add_argument("--clip-rank", type=int, help="OpenCLIP LoRA rank for V14-3 or V14-4B")
+            for key in _V143_OPTIONS:
+                q.add_argument("--" + key.replace("_", "-"), type=int, help="V14-3 only")
             for key, kind in (
                 ("bs", int),
                 ("accum", int),
@@ -326,6 +367,11 @@ def _options(argv):
                     default=None if key == "grad_ckpt" else v[key],
                 )
     a = p.parse_args(argv)
+    # Cache defaults apply to preprocessing/training. Later generation normally
+    # reads the imported snapshot even if the original disk is no longer mounted.
+    if a.command in (CHAIN, "v4", "g33") and getattr(a, "from_stage", None) not in ("gen", "a12"):
+        if not (getattr(a, "reuse_bank", None) or a.reuse_v12):
+            a.reuse_g33 = a.reuse_g33 or optional_path(c.g33.reuse_g33)
     a.explicit_gpu = any(arg == "--gpu" or arg.startswith("--gpu=") for arg in argv)
     return cfg, a
 
@@ -339,10 +385,58 @@ def _names(csv):
     return names
 
 
+def _configure_g33_encoder(c, a, reuse):
+    """Resolve raw inputs only when G33 may have to encode scans."""
+    a.tau = a.mask_tau
+    a.reuse_v12 = reuse
+    a.reuse_bank = reuse / "roi_bank" if reuse else optional_path(a.reuse_bank or c.g33.reuse_bank)
+    if not a.atlas_dir and not a.roi_masks:
+        a.atlas_dir = c.g33.atlas_dir
+        a.roi_masks = c.g33.roi_masks
+    if a.atlas_dir and a.roi_masks:
+        raise ValueError("Choose one of g33.atlas_dir and g33.roi_masks")
+    a.atlas_dir = optional_path(a.atlas_dir)
+    if not a.atlas_dir:
+        a.roi_masks = optional_path(a.roi_masks or optional_path(c.paths.outputs) / "roi_masks")
+    pattern = a.g33_encoder
+    if not pattern:
+        if c.paths.encoder and c.paths.encoders:
+            raise ValueError("Choose one of paths.encoder or paths.encoders")
+        pattern = (
+            str(Path(c.paths.encoders) / "sub{number}_encoder.pt")
+            if c.paths.encoders
+            else c.paths.encoder or c.paths.default_encoder
+        )
+    if not pattern or not 0 < a.tau < math.inf:
+        raise ValueError("Set --g33-encoder and a positive --mask-tau")
+    a.encoders = {
+        s: optional_path(str(pattern).replace("{subject}", s).replace("{number}", s[-2:]))
+        for s in a.peers
+    }
+    a.encoder_config = OmegaConf.to_container(c.model.params.fmri_encoder_config, resolve=True)
+
+
 def configure(cfg, a):
     from train.pipeline import make_plan, needs_trellis, validate_training
 
     c = cfg.config
+    if getattr(a, "variant", None) == "v144b":
+        # Only explicit options have values here. Unused YAML fields remain untouched.
+        for key in (
+            "app_weight",
+            "reuse_clip",
+            "clip_bs",
+            *_V143_OPTIONS,
+            *_FLOW_OPTIONS,
+            "grad_ckpt",
+            "zgt",
+            "voxels",
+            "encz_bs",
+            "gt_mesh",
+            "skip_corrupt_obj",
+        ):
+            if getattr(a, key, None) is not None:
+                raise ValueError(f"--{key.replace('_', '-')} does not apply to --variant v144b")
     plan = make_plan(a)
     if a.command == "test":
         return plan
@@ -384,11 +478,24 @@ def configure(cfg, a):
         a.elev = c.rendering.elev
     if a.command == "check-trellis":
         return plan
-    a.out = optional_path(a.out or c.method_cd.out)
+    a.out = optional_path(a.out) or cfg.output_root(getattr(a, "variant", None))
     if a.command == "render":
         a.glb = optional_path(a.glb)
         return plan
     reuse = optional_path(getattr(a, "reuse_v12", None))
+    if getattr(a, "reuse_g33", None) and "g33" not in plan:
+        raise ValueError("--reuse-g33 applies to Bank preparation, training or prediction.")
+    if "g33" in plan and a.reuse_g33:
+        a.reuse_g33 = optional_path(a.reuse_g33)
+        source, dest = a.reuse_g33.resolve(), a.out.resolve()
+        if source.is_relative_to(dest) or dest.is_relative_to(source):
+            raise ValueError("--reuse-g33 and --out must be separate experiment roots.")
+        if reuse or getattr(a, "reuse_bank", None):
+            raise ValueError("Choose only one of --reuse-g33, --reuse-bank or --reuse-v12.")
+        if a.command == "v4":
+            a.train_only = True
+        if "dino" in plan:
+            a.dino_read_only = True
     if (
         any(a.out.resolve().is_relative_to(old) for old in cfg.legacy_outputs)
         or (reuse and a.out.resolve().is_relative_to(reuse.resolve()))
@@ -424,7 +531,20 @@ def configure(cfg, a):
                 setattr(a, key, c.method_cd[key])
 
     if "v4" in plan:
-        if "clip" in plan:
+        if a.variant in ("v143", "v144b"):
+            if a.clip_rank is None:
+                a.clip_rank = c[a.variant].clip_rank
+        elif a.clip_rank is not None:
+            raise ValueError("--clip-rank requires --variant v143 or v144b.")
+        if a.variant == "v143":
+            for key in _V143_OPTIONS:
+                if getattr(a, key) is None:
+                    setattr(a, key, c.v143[key])
+        elif any(getattr(a, key) is not None for key in _V143_OPTIONS):
+            raise ValueError("Branch schedule and decoder rank require --variant v143.")
+        if a.variant == "v144b":
+            apply_method_defaults(("logit_scale", "sem_weight"))
+        elif "clip" in plan:
             apply_method_defaults(_CLIP_LOSSES)
         if "shapes" in plan:
             apply_method_defaults((*_FLOW_OPTIONS, "grad_ckpt"))
@@ -438,13 +558,18 @@ def configure(cfg, a):
         a.zgt = optional_path(a.zgt)
         if not a.voxels or a.encz_bs < 1:
             raise ValueError("Specify a voxel cache path and positive --encz-bs.")
-    if "clip" in plan:
+    if "clip" in plan or ("v4" in plan and a.variant == "v144b"):
         clip = c.get("clip") or OmegaConf.create(_DEFAULT_YAML).clip
+        a.clip_model = a.clip_model or clip.model
+        a.clip_pretrained = a.clip_pretrained or clip.pretrained
+        if a.clip_pretrained and a.clip_pretrained.startswith("~"):
+            a.clip_pretrained = str(Path(a.clip_pretrained).expanduser())
+        if a.variant == "v144b" and (not a.clip_model or not a.clip_pretrained):
+            raise ValueError("Specify an OpenCLIP model and a pretrained tag or local weights.")
+    if "clip" in plan:
         a.reuse_clip = (
             reuse / "clip/targets.pt" if reuse else optional_path(a.reuse_clip or clip.reuse)
         )
-        a.clip_model = a.clip_model or clip.model
-        a.clip_pretrained = a.clip_pretrained or clip.pretrained
         if a.clip_bs is None:
             a.clip_bs = clip.batch_size
         if a.clip_bs < 1:
@@ -453,34 +578,9 @@ def configure(cfg, a):
         a.dino = optional_path(a.dino)
     if "g33" in plan:
         a.peers = sorted(set(a.subs + (_names(a.peers) if a.peers else [])))
-        a.tau = a.mask_tau
         a.bank_dir = a.out / "roi_bank"
-        a.reuse_v12 = reuse
-        a.reuse_bank = reuse / "roi_bank" if reuse else optional_path(a.reuse_bank)
-        if not a.atlas_dir and not a.roi_masks:
-            a.atlas_dir = c.g33.atlas_dir
-            a.roi_masks = c.g33.roi_masks
-        if a.atlas_dir and a.roi_masks:
-            raise ValueError("Choose one of g33.atlas_dir and g33.roi_masks")
-        a.atlas_dir = optional_path(a.atlas_dir)
-        if not a.atlas_dir:
-            a.roi_masks = optional_path(a.roi_masks or optional_path(c.paths.outputs) / "roi_masks")
-        pattern = a.g33_encoder
-        if not pattern:
-            if c.paths.encoder and c.paths.encoders:
-                raise ValueError("Choose one of paths.encoder or paths.encoders")
-            pattern = (
-                str(Path(c.paths.encoders) / "sub{number}_encoder.pt")
-                if c.paths.encoders
-                else c.paths.encoder or c.paths.default_encoder
-            )
-        if not pattern or not 0 < a.tau < math.inf:
-            raise ValueError("Set --g33-encoder and a positive --mask-tau")
-        a.encoders = {
-            s: optional_path(str(pattern).replace("{subject}", s).replace("{number}", s[-2:]))
-            for s in a.peers
-        }
-        a.encoder_config = OmegaConf.to_container(c.model.params.fmri_encoder_config, resolve=True)
+        if not a.reuse_g33:
+            _configure_g33_encoder(c, a, reuse)
     if (
         any(getattr(a, k, 1) < 1 for k in ("bs", "accum", "steps", "log_every", "g33_bs"))
         or any(getattr(a, k, 0) < 0 for k in ("save_every", "val_every", "limit"))

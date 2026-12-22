@@ -146,8 +146,8 @@ class PerceptualTests(unittest.TestCase):
     @torch.no_grad()
     def test_last_global_query_sets_patch_mean(self):
         outputs = []
-        hook = self.model.global_readout.register_forward_hook(
-            lambda module, inputs, result: outputs.append(result[0])
+        hook = self.model.head.global_out.register_forward_hook(
+            lambda module, inputs, result: outputs.append(result)
         )
         tokens = self.run_model()["tokens"]
         hook.remove()
@@ -196,6 +196,41 @@ class PerceptualTests(unittest.TestCase):
             expected = self.run_model()
             for key, value in restored(self.queries, self.subjects, self.idx).items():
                 torch.testing.assert_close(value, expected[key], atol=0, rtol=0)
+
+    def test_v14_content_survives_zero_profile(self):
+        # q and p are independent inputs to fusion. Removing the contrast should
+        # still allow different responses from the same subject to decode differently.
+        self.model = self.make_c2()
+        self.model.bank.contrast.zero_()
+        sid = torch.zeros_like(self.subjects)
+        out = self.model(self.queries, sid)
+        self.assertEqual(out["profiles"].count_nonzero(), 0)
+        self.assertFalse(torch.allclose(*out["tokens"].unbind(0)))
+        out["tokens"].square().mean().backward()
+        self.assertGreater(self.queries.grad.abs().sum(), 0)
+
+    def test_v14_profile_and_content_both_contribute(self):
+        z = self.run_model()
+        # In particular the decoder cannot ignore Profile via the new direct path.
+        grad = torch.autograd.grad(z["tokens"].square().mean(), z["profiles"])[0]
+        self.assertGreater(grad.abs().sum(), 0)
+        with patch.object(self.model.bank, "forward", return_value=torch.zeros_like(z["profiles"])):
+            self.assertFalse(torch.allclose(z["tokens"], self.run_model()["tokens"]))
+
+    def test_v14_global_local_exchange_is_bidirectional(self):
+        self.assertEqual(len(self.model.blocks), 2)
+        width = self.model.width
+        for block in self.model.blocks:
+            g = torch.randn(1, GLOBAL + 1, width, requires_grad=True)
+            x = torch.randn(1, 37 * 37, width, requires_grad=True)
+            next_g, next_x = block(g, x)
+            g_to_x = torch.autograd.grad(next_x[:, 0].square().mean(), g, retain_graph=True)[0]
+            x_to_g = torch.autograd.grad(next_g[:, 0].square().mean(), x)[0]
+            self.assertGreater(g_to_x.abs().sum(), 0)
+            self.assertGreater(x_to_g.abs().sum(), 0)
+            self.assertEqual(block.spatial[0].groups, width)
+            self.assertEqual(block.spatial[0].kernel_size, (3, 3))
+        self.assertEqual(self.model.head.patch_out[-1].in_features, 3 * width)
 
     def test_invalid_inputs(self):
         for bad in (self.queries[:, :5], self.queries.long(), self.queries[:, :, :8]):

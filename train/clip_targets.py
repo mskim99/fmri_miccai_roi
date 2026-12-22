@@ -21,7 +21,33 @@ def _prompts():
     return [f"a 3D object of {preprocess.CLASSES[s]}" for s in preprocess.SYN]
 
 
-def _inputs(args):
+def _teacher(args, cached=None):
+    local = Path(args.clip_pretrained).expanduser()
+    if local.is_file():
+        return str(local.resolve()), fingerprint([local])
+    if cached is not None and cached.get("weights_hash") is not None:
+        # A resumed V14-3 model embeds its original frozen blocks.
+        if (
+            getattr(args, "resume", False)
+            and (args.out / "v143/state_latest.pt").is_file()
+            and cached.get("pretrained") == str(local.resolve())
+        ):
+            return str(local.resolve()), cached["weights_hash"]
+        raise FileNotFoundError(f"Missing pretrained OpenCLIP weights at {local}")
+    return str(args.clip_pretrained), None
+
+
+def verify_teacher(args, meta):
+    pretrained, digest = _teacher(args, meta)
+    if (meta.get("model"), meta.get("pretrained"), meta.get("weights_hash")) != (
+        args.clip_model,
+        pretrained,
+        digest,
+    ):
+        raise ValueError("V14-3 OpenCLIP weights and CLIP targets disagree")
+
+
+def _inputs(args, cached=None):
     if min(args.clip_bs, args.log_every) < 1 or args.view < 0:
         raise ValueError("Expected positive CLIP batch size and log interval and nonnegative view")
     if not args.clip_model or not args.clip_pretrained:
@@ -37,15 +63,22 @@ def _inputs(args):
         raise ValueError(f"Unknown CLIP training category: {min(unknown)}")
     train, val = split_for_v4(categories, args.hold)
     images = [args.frames / uid / f"{args.view}.png" for uid in train + val]
-    for path in images:
-        if not path.is_file():
-            raise FileNotFoundError(f"Missing CLIP target image {path}. Run frames first.")
-    local = Path(args.clip_pretrained).expanduser()
+    if cached is not None and not any(p.is_file() for p in images):
+        if not cached.get("frames_hash"):
+            raise ValueError("Missing image digest in CLIP targets")
+        log_line("[CLIP] 원본 프레임 없음 | 캐시 무결성, UID, 클래스, 분할, 모델, 뷰만 검증합니다.")
+        frames_hash = cached["frames_hash"]
+    else:
+        for path in images:
+            if not path.is_file():
+                raise FileNotFoundError(f"Missing CLIP target image {path}. Run frames first.")
+        frames_hash = fingerprint(images)
+    pretrained, weights_hash = _teacher(args, cached)
     meta = {
         "format": _FORMAT,
         "model": args.clip_model,
-        "pretrained": str(local.resolve()) if local.is_file() else str(args.clip_pretrained),
-        "weights_hash": fingerprint([local]) if local.is_file() else None,
+        "pretrained": pretrained,
+        "weights_hash": weights_hash,
         "classes": list(preprocess.SYN),
         "prompts": _prompts(),
         "train": train,
@@ -56,7 +89,7 @@ def _inputs(args):
         "splits_hash": fingerprint(
             args.data_root / "annotations" / f"core_{s}_list.txt" for s in ("train", "test")
         ),
-        "frames_hash": fingerprint(images),
+        "frames_hash": frames_hash,
     }
     return meta, images
 
@@ -108,7 +141,7 @@ def _digest(meta, text, images):
     return digest.hexdigest()
 
 
-def _read(path, expected=None):
+def _read(path):
     try:
         payload = torch.load(path, map_location="cpu", weights_only=True)
     except (pickle.UnpicklingError, RuntimeError, EOFError, IndexError) as exc:
@@ -116,9 +149,6 @@ def _read(path, expected=None):
     meta = payload.get("meta") if isinstance(payload, dict) else None
     if not isinstance(meta, dict) or meta.get("format") != _FORMAT:
         raise ValueError(f"Invalid CLIP cache format at {path}")
-    if expected is not None and meta != expected:
-        changed = [key for key in expected if meta.get(key) != expected[key]]
-        raise ValueError(f"Changed CLIP inputs {changed} at {path}. Choose a new --out.")
     if meta.get("classes") != preprocess.SYN or meta.get("prompts") != _prompts():
         raise ValueError(f"CLIP class order or prompts differ at {path}")
     train, val = meta.get("train"), meta.get("val")
@@ -153,16 +183,20 @@ def _read(path, expected=None):
 def prepare_clip(args) -> Path:
     """Cache a single set of targets, even when multiple subjects share the run."""
     path = args.out / "clip" / "targets.pt"
-    meta, images = _inputs(args)
-    if path.is_file():
-        _read(path, expected=meta)
-        log_line(f"[CLIP] 검증된 타깃 재사용 | {path}")
-        return path
-    source = getattr(args, "reuse_clip", None)
+    source = path if path.is_file() else getattr(args, "reuse_clip", None)
     if source:
-        _, text, features = _read(source, expected=meta)
+        cached, text, features = _read(source)
+        offline = getattr(args, "variant", None) == "v143"
+        meta, _ = _inputs(args, cached if offline else None)
+        if cached != meta:
+            changed = [k for k in meta if cached.get(k) != meta[k]]
+            raise ValueError(f"Changed CLIP inputs {changed} at {source}. Choose a new --out.")
+        if path.is_file():
+            log_line(f"[CLIP] 검증된 타깃 재사용 | {path}")
+            return path
         log_line(f"[CLIP] 기존 타깃 검증 및 복사 | {source} → {path}")
     else:
+        meta, images = _inputs(args)
         text, features = _encode(args, meta, images)
     payload = {"meta": meta, "text": text, "images": features}
     payload["digest"] = _digest(meta, text, features)
@@ -192,6 +226,7 @@ def load_clip(path, train_uids, val_uids):
     valid = (counts[labels] > 0) & (appearance.norm(dim=1) > _EPS)
     appearance[~valid] = 0
     return {
+        "meta": meta,
         "uids": uids,
         "classes": classes,
         "text": text,

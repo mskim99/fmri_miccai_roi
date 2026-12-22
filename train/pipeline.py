@@ -11,7 +11,15 @@ from argparse import Namespace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from train.run_io import VARIANTS, fingerprint, log_line, read_json, record_run, run_path
+from train.run_io import (
+    VARIANTS,
+    check_decoder_run,
+    fingerprint,
+    log_line,
+    read_json,
+    record_run,
+    run_path,
+)
 
 CHAIN = "g33-v4-a12"
 STAGES = ("g33", "v4", "gen", "a12")
@@ -26,22 +34,50 @@ def run_dir(args, subject):
 def validate_training(a):
     """Check the experiment before preprocessing and when called as a library."""
     if a.variant not in VARIANTS:
-        raise ValueError("Use --variant c2, c or cd")
+        raise ValueError(f"Choose --variant from {VARIANTS}")
     if min(a.steps, a.bs, a.accum, a.log_every) < 1 or min(a.val_every, a.save_every) < 0:
         raise ValueError("Invalid training size or interval")
     if not 0 <= a.seed < 2**32:
         raise ValueError("Choose a seed in [0, 2**32)")
+    if a.decoder_width < 2 or a.adapter_dim < 1:
+        raise ValueError("Expected decoder_width >= 2 and adapter_dim >= 1")
     weights = (a.dino_weight, a.global_weight, a.residual_weight)
     active = a.dino_weight and (a.global_weight or a.residual_weight)
-    if a.variant != "c2":
+    if a.variant == "v144b":
+        if not active or not 0 < a.sem_weight < math.inf:
+            raise ValueError("V14-4B needs both semantic and DINO objectives.")
+        if type(a.clip_rank) is not int or a.clip_rank < 1:
+            raise ValueError("V14-4B needs a positive integer --clip-rank.")
+    elif a.variant != "c2":
         weights += (a.sem_weight, a.app_weight)
         active = active or a.sem_weight or a.app_weight or a.variant == "cd"
-        if not 0 < a.logit_scale < math.inf:
-            raise ValueError("Use a positive finite logit_scale")
+    if a.variant != "c2" and not 0 < a.logit_scale < math.inf:
+        raise ValueError("Use a positive finite logit_scale")
     if not active or not all(math.isfinite(w) and w >= 0 for w in weights):
         raise ValueError("Use nonnegative finite weights and at least one active objective")
     if not 0 < a.decoder_lr < math.inf:
         raise ValueError("Use a positive finite decoder_lr")
+    if a.variant == "v143":
+        if (
+            type(a.branch_steps) is not int
+            or type(a.geometry_steps) is not int
+            or a.branch_steps < 1
+            or a.geometry_steps < 1
+            or a.steps <= a.branch_steps + a.geometry_steps
+        ):
+            raise ValueError(
+                "V14-3 needs --branch-steps >= 1, --geometry-steps >= 1 and at least one "
+                "joint step. For a three-step smoke test, use --branch-steps 1 "
+                "--geometry-steps 1 --steps 3."
+            )
+        if any(type(r) is not int or r < 1 for r in (a.clip_rank, a.decoder_rank)):
+            raise ValueError("Use positive integer --clip-rank and --decoder-rank.")
+        if a.decoder_rank > a.decoder_width:
+            raise ValueError("V14-3 requires --decoder-rank <= --decoder-width.")
+        if not (a.sem_weight or a.app_weight):
+            raise ValueError("V14-3 needs an active CLIP objective during branch training.")
+        if not (a.dino_weight and (a.global_weight or a.residual_weight)):
+            raise ValueError("V14-3 needs an active DINO objective during geometry training.")
     if a.variant == "cd":
         if not all(0 < x < math.inf for x in (a.flow_lr, a.rank, a.alpha, a.flow_weight)):
             raise ValueError(
@@ -52,6 +88,8 @@ def validate_training(a):
 
 
 def make_plan(a):
+    if a.command == "clip" and getattr(a, "variant", None) == "v144b":
+        raise ValueError("V14-4B builds text prototypes inside v4. Skip the clip image stage.")
     if a.command == CHAIN:
         stages = STAGES[STAGES.index(a.from_stage) : STAGES.index(a.to_stage) + 1]
         if not stages:
@@ -61,9 +99,15 @@ def make_plan(a):
     else:
         stages = [a.command]
     result = []
+    if (
+        "g33" not in stages
+        and ("v4" in stages or "v4-predict" in stages or "gen" in stages)
+        and getattr(a, "reuse_g33", None)
+    ):
+        result.append("g33")
     for name in stages:
         if name == "v4":
-            if a.variant != "c2":
+            if a.variant not in ("c2", "v144b"):
                 result.append("clip")
             result.append("dino")
             if a.variant == "cd":
@@ -78,7 +122,9 @@ def _show(a, plan):
     log_line(" → ".join(plan))
     if hasattr(a, "out"):
         log_line(f"output = {a.out}")
-    if "g33" in plan:
+    if "g33" in plan and a.reuse_g33:
+        log_line(f"G33 | verify and copy {a.reuse_g33} | peers {a.peers} | no ViT")
+    elif "g33" in plan:
         log_line(
             f"G33 | peers {a.peers} | masks {a.atlas_dir or a.roi_masks} | bank source {a.reuse_bank or 'local'}"
         )
@@ -89,12 +135,33 @@ def _show(a, plan):
             f"CLIP | {a.clip_model} | {a.clip_pretrained} | {a.frames} | source {a.reuse_clip or 'local'}"
         )
     if "dino" in plan:
-        log_line(f"DINO | {a.dino}")
+        log_line(f"DINO | {a.dino} | {'read only' if a.dino_read_only else 'fill missing'}")
     if "shapes" in plan:
         log_line(
             f"Shapes | zgt {a.zgt or a.out / 'zgt'} | voxels {a.voxels} | GT {a.gt_mesh} | skip corrupt OBJ {a.skip_corrupt_obj}"
         )
     if "v4" in plan:
+        if a.variant == "v144b":
+            log_line(
+                f"V14-4B | joint training 1–{a.steps:,} | ROI + semantic FiLM + DINO | "
+                f"width {a.decoder_width} | no appearance or flow"
+            )
+            log_line(
+                f"CLIP text | {a.clip_model} | {a.clip_pretrained} | Q/V LoRA rank {a.clip_rank}"
+            )
+        elif a.variant == "v143":
+            joint = a.steps - a.branch_steps - a.geometry_steps
+            log_line(
+                f"V14-3 | new decoder, no previous run required | width {a.decoder_width} | "
+                f"CLIP rank {a.clip_rank} | decoder rank {a.decoder_rank}"
+            )
+            log_line(
+                f"V14-3 | branches {a.branch_steps} → geometry {a.geometry_steps} → joint {joint}"
+            )
+        else:
+            log_line(
+                f"V14 | ROI content + profile | 2 global-local blocks | width {a.decoder_width}"
+            )
         total = a.bs * a.accum * a.steps
         n, r = divmod(total, len(a.subs))
         shown = f"{n:,}–{n + 1:,}" if r else f"{n:,}"
@@ -146,6 +213,7 @@ def execute(a, plan):
         )
         return
     if "v4" in plan:
+        check_decoder_run(a.out / a.variant)
         if "g33" not in plan and not (a.out / "roi_bank/ready.json").is_file():
             raise FileNotFoundError(f"Run g33 before v4 in {a.out}")
         if (a.out / a.variant / "state_latest.pt").exists() and not a.resume:
@@ -177,6 +245,7 @@ def _restore_args(payload):
         "roi_masks",
         "dino",
         "glb",
+        "reuse_g33",
         "reuse_v12",
         "reuse_bank",
         "reuse_clip",
@@ -216,11 +285,16 @@ def _dino(a):
         if not path.exists():
             missing.append(uid)
     log_line(f"[DINO] {len(train) - len(missing)}/{len(train)} ready | {len(missing)} missing")
+    if getattr(a, "dino_read_only", False) and missing:
+        raise FileNotFoundError(
+            f"Read-only DINO cache is missing {len(missing)} training UIDs. "
+            f"First missing file: {a.dino / (missing[0] + '.npy')}. Check --dino."
+        )
     if not recipe.exists() and any(a.dino.glob("*.npy")):
         log_line(
             "[DINO] 기존 캐시의 크기와 유한값을 검증했습니다. 원본 뷰와 임계값은 기존 설정을 확인하세요."
         )
-    elif not recipe.exists():
+    elif not recipe.exists() and not getattr(a, "dino_read_only", False):
         from train.run_io import write_report
 
         write_report(recipe, settings)
@@ -304,6 +378,11 @@ def _worker(stage, a):
         # The TRELLIS worker sees just one device after CUDA_VISIBLE_DEVICES.
         a.device = "cuda:0"
     if stage == "g33":
+        if getattr(a, "reuse_g33", None):
+            from train.g33_bank import reuse_g33
+
+            return reuse_g33(a, a.reuse_g33)
+
         import torch
         from omegaconf import OmegaConf
 

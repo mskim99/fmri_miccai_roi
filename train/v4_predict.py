@@ -1,4 +1,4 @@
-"""Export C, C-2 or C+D predictions from unseen fMRI queries only."""
+"""Export V14-4B, V14-3, C, C-2 or C+D predictions from unseen fMRI queries only."""
 
 import hashlib
 from pathlib import Path
@@ -9,7 +9,15 @@ import numpy as np
 from preprocess import SYN, read_keys
 from train.g33_feat import TOKEN_SHAPE, _save_token
 from train.roi_masks import N_ROIS, ROI_NAMES
-from train.run_io import VARIANTS, fingerprint, log_line, read_json, record_run, write_report
+from train.run_io import (
+    DECODER_FORMAT,
+    VARIANTS,
+    fingerprint,
+    log_line,
+    read_json,
+    record_run,
+    write_report,
+)
 
 
 def load_decoder(weights, variant, step):
@@ -17,15 +25,43 @@ def load_decoder(weights, variant, step):
     import torch
 
     ckpt = torch.load(weights, map_location="cpu", weights_only=True)
+    if not isinstance(ckpt, dict) or ckpt.get("format") != DECODER_FORMAT:
+        raise ValueError(
+            f"Expected a V14 decoder at {weights}. Older models require a new V14 run "
+            "using the existing G33 Bank and DINO features."
+        )
+    network = ckpt.get("network")
+    if variant == "v144b" and ckpt.get("variant") == variant:
+        from train.v144b import validate_network
+
+        validate_network(network)
+    if variant == "v143" and ckpt.get("variant") == variant:
+        from train.v143 import phase_at, validate_network
+
+        validate_network(network)
+        if phase_at(step, network) == "branch":
+            raise ValueError(
+                "V14-3 branch-only checkpoint. Choose a step after geometry training begins."
+            )
     if (
         variant not in VARIANTS
-        or not isinstance(ckpt, dict)
-        or ckpt.get("format") != "roi-prism-cd-v1"
         or ckpt.get("variant") != variant
         or ckpt.get("step") != step
-        or not {"flow", "lora"} <= ckpt.keys()
+        or not {"flow", "lora", "subjects", "bank", "model"} <= ckpt.keys()
+        or not isinstance(ckpt["model"], dict)
+        or not ckpt["model"]
+        or not isinstance(network, dict)
+        or (
+            variant not in ("v143", "v144b")
+            and set(network) != {"width", "adapter_dim", "n_subjects", "clip_dim"}
+        )
+        or any(
+            type(network[k]) is not int or network[k] < (2 if k == "width" else 1)
+            for k in ("width", "adapter_dim", "n_subjects")
+        )
+        or network["width"] < 2
     ):
-        raise ValueError(f"Incompatible V4 decoder for {variant} step {step} at {weights}")
+        raise ValueError(f"Incompatible V14 decoder for {variant} step {step} at {weights}")
     flow, lora = ckpt["flow"], ckpt["lora"]
     if variant != "cd":
         if flow is not None or lora is not None:
@@ -37,18 +73,21 @@ def load_decoder(weights, variant, step):
         or not lora
     ):
         raise ValueError(f"Missing C+D flow metadata or LoRA adapters in {weights}")
-    network = ckpt.get("network")
+    dim = network["clip_dim"]
     if variant == "c2":
-        if (
-            not isinstance(network, dict)
-            or set(network) != {"width", "adapter_dim", "n_subjects", "clip_dim"}
-            or network["clip_dim"] is not None
-            or {"text", "classes"} & ckpt.keys()
-            or not {"bank", "subjects", "model"} <= ckpt.keys()
-        ):
+        if dim is not None or {"text", "classes"} & ckpt.keys():
             raise ValueError(f"Invalid C-2 decoder metadata at {weights}")
-    elif "network" in ckpt and (not isinstance(network, dict) or network.get("clip_dim") is None):
-        raise ValueError(f"Missing CLIP dimension for {variant} decoder at {weights}")
+    else:
+        text = ckpt.get("text")
+        if (
+            type(dim) is not int
+            or dim < 2
+            or ckpt.get("classes") != SYN
+            or not isinstance(text, torch.Tensor)
+            or text.shape != (len(SYN), dim)
+            or not torch.allclose(text.float().norm(dim=-1), torch.ones(len(SYN)), atol=1e-4)
+        ):
+            raise ValueError(f"Invalid CLIP classes or text prototypes at {weights}")
     return ckpt
 
 
@@ -59,6 +98,8 @@ def verify_predictions(folder, weights, uids):
     ready = read_json(folder / "ready.json")
     subject = folder.parents[1]
     variant = meta.get("v4_mode")
+    if meta.get("decoder_format") != DECODER_FORMAT:
+        raise ValueError(f"Expected a V14 prediction at {folder}. Run v4-predict with V14 weights.")
     if (
         variant not in VARIANTS
         or meta["subject"] != subject.name
@@ -97,7 +138,15 @@ def _export(args, folder, subject, sid, uids, queries, model, text, drop_roi):
     }
     if text is not None:
         metadata["classes"] = SYN
-        fields.update(sem_attn=(N_ROIS,), app_attn=(N_ROIS,), logits=(len(SYN),))
+        fields.update(sem_attn=(N_ROIS,), logits=(len(SYN),))
+        if args.variant != "v144b":
+            fields["app_attn"] = (N_ROIS,)
+    if args.variant == "v143":
+        fields.update(
+            app_slot_attn=(4, N_ROIS),
+            global_factor_attn=(GLOBAL + 1, 5),
+            patch_factor_attn=(PATCHES, 5),
+        )
     stats = {k: np.empty((len(uids), *shape), np.float32) for k, shape in fields.items()}
     if (
         previous.get("manifest") == manifest
@@ -178,32 +227,33 @@ def predict(args):
     from train.pipeline import run_dir
     from train.v4_decoder import ROITokenDecoder
 
-    state, digest = load_bank(args)
     weights = args.out / args.variant / f"decoder_{args.steps}.pt"
-    decoder = fingerprint([weights])
     ckpt = load_decoder(weights, args.variant, args.steps)
+    state, digest = load_bank(args)
     if (
-        not {"bank", "subjects", "network", "model"} <= ckpt.keys()
-        or ckpt["bank"] != digest
+        ckpt["bank"] != digest
+        or ckpt["network"]["n_subjects"] != len(state["subjects"])
         or not set(args.subs) <= set(ckpt["subjects"]) <= set(state["subjects"])
     ):
-        raise ValueError(f"Incompatible V4 decoder, bank or subjects at {weights}")
-    text = None
-    if args.variant != "c2":
-        if ckpt.get("classes") != SYN or not isinstance(ckpt.get("text"), torch.Tensor):
-            raise ValueError(f"Invalid CLIP classes or text prototypes at {weights}")
-        text = ckpt["text"].float()
-        if text.shape != (len(SYN), ckpt["network"]["clip_dim"]) or not torch.allclose(
-            text.norm(dim=-1), torch.ones(len(SYN)), atol=1e-4
-        ):
-            raise ValueError(f"Invalid text prototypes at {weights}")
-        text = text.to(args.device)
+        raise ValueError(f"Incompatible V14 decoder, bank or subjects at {weights}")
+    decoder = fingerprint([weights])
+    text = None if args.variant == "c2" else ckpt["text"].float().to(args.device)
     uids = [key.split("/")[1] for key in read_keys(args.data_root, "test")]
     if set(uids).intersection(key.split("/")[1] for key in state["refs"]):
         raise ValueError("Test UIDs overlap the G33 reference bank.")
     uids = uids[: args.limit or None]
     drop_roi = ROI_NAMES.index(args.drop_roi) if args.drop_roi is not None else None
-    model = ROITokenDecoder(state["bank_h"], state["bank_ok"], **ckpt["network"])
+    if args.variant == "v143":
+        from train.v143 import IndependentDecoder
+
+        decoder_class = IndependentDecoder
+    elif args.variant == "v144b":
+        from train.v144b import SemanticDecoder
+
+        decoder_class = SemanticDecoder
+    else:
+        decoder_class = ROITokenDecoder
+    model = decoder_class(state["bank_h"], state["bank_ok"], **ckpt["network"])
     model.load_state_dict(ckpt["model"], strict=True)
     del ckpt
     model.eval().requires_grad_(False).to(args.device)
@@ -217,6 +267,7 @@ def predict(args):
             record_run(
                 folder,
                 {
+                    "decoder_format": DECODER_FORMAT,
                     "v4_mode": args.variant,
                     "run": folder.parent.name,
                     "subject": subject,

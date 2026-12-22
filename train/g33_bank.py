@@ -144,21 +144,24 @@ def _open_bank(path, peers, refs):
 
 def load_bank(args):
     """Verify the immutable bank without opening scans, images or encoder weights."""
-    root = args.out / "roi_bank"
+    return _read_bank(args.out / "roi_bank", args.subs)
+
+
+def _read_bank(root, subjects):
     path = root / "bank.pt"
     meta = read_json(root / "manifest.json")
     digest = fingerprint([path])
     if (
         meta.get("format") != "g33-roi-v1"
         or digest != read_json(root / "ready.json").get("bank")
-        or not set(args.subs) <= set(meta["subjects"])
+        or not set(subjects) <= set(meta["subjects"])
     ):
         raise ValueError(f"Inconsistent G33 bank or subject selection at {root}")
     return _open_bank(path, meta["subjects"], meta["refs"]), digest
 
 
 def _import_bank(src, dest, inputs):
-    """Copy an approved v11 or v12 frozen bank. Never write into its original run."""
+    """Copy a verified frozen bank. Never write into its original run."""
     if src.resolve() == dest.resolve():
         raise ValueError(
             "Set --reuse-bank to the original roi_bank folder and --out to a new root."
@@ -401,14 +404,14 @@ def _queries(args, subject, splits, state, digest):
         receipt = root / split / "ready.json"
         if not receipt.exists() or previous[split] != checksums[split]:
             _write_receipt(
-                receipt, {"subject": subject, "bank": digest, "queries": checksums[split]}
+                receipt,
+                {"subject": subject, "bank": digest, "queries": checksums[split]},
             )
     log_line(f"[G33 ROI] {subject} | float32 쿼리 [{N_ROIS},{bank.size(-1)}] | {root}")
 
 
-@torch.inference_mode()
-def run_g33(args):
-    """Build one frozen reference bank and cache ROI queries for the requested targets."""
+def _reference_splits(args):
+    """Share the exact UID split and subject constraints between build and import."""
     for subjects in (args.peers, args.subs):
         if (
             not subjects
@@ -418,8 +421,6 @@ def run_g33(args):
             raise ValueError("G33 expects distinct subject folder names")
     if not set(args.subs) <= set(args.peers):
         raise ValueError("Every G33 target subject must be included in the peer bank")
-    if min(args.bs, args.log_every) < 1:
-        raise ValueError("G33 needs a positive batch size and log interval")
     splits = {"train": read_keys(args.data_root, "train")}
     uids = {key.split("/")[1] for key in splits["train"]}
     train_only = getattr(args, "train_only", False)
@@ -436,6 +437,95 @@ def run_g33(args):
         raise ValueError("G33 needs at least two reference UIDs after --hold")
     if len(args.peers) > 1 and len(refs) == 2:
         raise ValueError("Peer contrast needs at least three training UIDs after --hold.")
+    return splits, refs
+
+
+def _reuse_queries(args, source, subject, split, uids, state, digest):
+    """Import held-out and test queries. Training references already live in bank.pt."""
+    src = source / subject / "g33"
+    dst = args.out / subject / "g33"
+    if not (dst / split / "queries").resolve().is_relative_to(args.out.resolve()):
+        raise ValueError(f"Destination G33 queries must be inside --out: {dst}")
+    meta = read_json(src / "manifest.json")
+    part = read_json(src / split / "manifest.json")
+    annotation = args.data_root / "annotations" / f"core_{split}_list.txt"
+    if (
+        meta.get("format") != "g33-queries-v1"
+        or meta.get("source") != "roi"
+        or meta.get("hold") != args.hold
+        or meta.get("width") != state["bank_h"].size(-1)
+        or part.get("bank") != digest
+        or part.get("subject") != subject
+        or part.get("annotation") != fingerprint([annotation])
+    ):
+        raise ValueError(f"Incompatible G33 {split} annotations or query metadata in {src}")
+    rows = load_queries(src, subject, state, digest, split, uids)
+    record_run(dst, meta)
+    folder = dst / split
+    record_run(folder, part)
+    queries = folder / "queries"
+    queries.mkdir(exist_ok=True)
+    hashes = {}
+    for uid, row in zip(uids, rows):
+        path = queries / f"{uid}.npy"
+        hashes[uid] = hashlib.sha256(row).hexdigest()
+        if _read_query(path, row.shape[-1], hashes[uid]) is None:
+            (folder / "ready.json").unlink(missing_ok=True)
+            _save_token(path, row)
+    receipt = {"subject": subject, "bank": digest, "queries": hashes}
+    ready = folder / "ready.json"
+    if not ready.is_file() or read_json(ready) != receipt:
+        _write_receipt(ready, receipt)
+    log_line(f"[G33 REUSE] {subject} | {split} 쿼리 {len(uids)}개 | {src}")
+
+
+@torch.inference_mode()
+def reuse_g33(args, source):
+    """Reuse an explicit cache snapshot without accessing scans, atlas, ViT or CUDA."""
+    source = Path(source).resolve()
+    out = args.out.resolve()
+    if out.is_relative_to(source) or source.is_relative_to(out):
+        raise ValueError("--reuse-g33 and --out must be separate experiment roots.")
+    splits, refs = _reference_splits(args)
+    src, dest = source / "roi_bank", out / "roi_bank"
+    if not dest.resolve().is_relative_to(out):
+        raise ValueError(f"Destination G33 Bank must be inside --out: {dest}")
+    meta = read_json(src / "manifest.json")
+    expected = dict(
+        format="g33-roi-v1",
+        subjects=list(args.peers),
+        refs=refs,
+        roi_names=list(ROI_NAMES),
+        frames=list(FRAMES),
+        hold=args.hold,
+    )
+    changed = [key for key, value in expected.items() if meta.get(key) != value]
+    if changed:
+        raise ValueError(f"Incompatible --reuse-g33 cache at {src}. Check {changed}.")
+    state, digest = _read_bank(src, args.subs)
+    record_run(dest, meta)
+    _import_bank(src, dest, meta)
+    if (
+        read_json(dest / "ready.json").get("bank") != digest
+        or fingerprint([dest / "bank.pt"]) != digest
+    ):
+        raise ValueError(f"Invalid copied G33 Bank at {dest}. Choose a new --out.")
+    ref_set = set(refs)
+    for split, keys in splits.items():
+        uids = [key.split("/")[1] for key in keys if key not in ref_set]
+        if uids:
+            for subject in args.subs:
+                _reuse_queries(args, source, subject, split, uids, state, digest)
+    log_line(f"[G33 REUSE] 참조 {len(refs)}개 | {src} → {dest}")
+    return dest / "bank.pt"
+
+
+@torch.inference_mode()
+def run_g33(args):
+    """Build one frozen reference bank and cache ROI queries for the requested targets."""
+    if min(args.bs, args.log_every) < 1:
+        raise ValueError("G33 needs a positive batch size and log interval")
+    splits, refs = _reference_splits(args)
     if torch.device(args.device).type == "cuda" and not torch.cuda.is_available():
         raise ValueError("CUDA unavailable. Try g33 --device cpu for G33.")
     state, digest = _bank(args, refs)

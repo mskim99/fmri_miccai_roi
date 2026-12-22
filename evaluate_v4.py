@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""Score saved C+D, C, C-2, Method A or individual/shared V4 results independently.
+"""Score saved V14-4B, V14-3, C+D, C, C-2, Method A or individual/shared V4 results independently.
 
+    python evaluate_v4.py --mode v144b --stage both --render-missing
+    python evaluate_v4.py --mode v143 --stage both --render-missing
     python evaluate_v4.py --mode cd --stage raw --check-files
     python evaluate_v4.py --mode cd --stage both --render-missing
     python evaluate_v4.py --mode c --drop-roi V1
@@ -59,7 +61,7 @@ def options():
         "--drop-roi",
         type=str.upper,
         choices=ROI_NAMES,
-        help="Score a previously generated C+D, C, C-2 or Method A run with this ROI omitted.",
+        help="Score an ROI run generated with this region omitted.",
     )
     p.add_argument(
         "--steps", type=int, help="Checkpoint step. Defaults to the configured training length."
@@ -299,7 +301,7 @@ def main():
 
     cfg = prism.Settings(a.config)
     v, ev, paths = cfg.config.method_cd, cfg.config.evaluation, cfg.config.paths
-    root = (a.root or Path(v.out)).expanduser().resolve()
+    root = (a.root or cfg.output_root(a.mode)).expanduser().resolve()
     step = a.steps or int(v.steps)
     subs = [s.strip() for s in (a.subs or prism.csv_option(v.subjects)).split(",")]
     if not all(map(preprocess.is_component, subs)) or len(set(subs)) != len(subs):

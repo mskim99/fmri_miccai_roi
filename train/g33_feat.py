@@ -21,15 +21,26 @@ def split_for_v4(uids, hold):
     return [uid for uid in uids if uid not in held], sorted(held)
 
 
+def read_dino(path, *, mmap=False):
+    """Use one DINO input contract for the preflight and training loop."""
+    arr = np.load(path, allow_pickle=False, mmap_mode="r" if mmap else None)
+    if isinstance(arr, np.lib.npyio.NpzFile):
+        arr.close()
+        raise ValueError(f"Expected a single DINO array at {path}")
+    if (
+        not isinstance(arr, np.ndarray)
+        or arr.dtype != np.float16
+        or arr.shape != TOKEN_SHAPE
+        or not np.isfinite(arr).all()
+    ):
+        raise ValueError(f"Expected a finite float16 DINO target {TOKEN_SHAPE} at {path}")
+    return arr
+
+
 def _valid_token(path):
     try:
-        arr = np.load(path, allow_pickle=False, mmap_mode="r")
-        return (
-            isinstance(arr, np.ndarray)
-            and arr.dtype == np.float16
-            and arr.shape == TOKEN_SHAPE
-            and np.isfinite(arr).all()
-        )
+        read_dino(path, mmap=True)
+        return True
     except (OSError, ValueError, EOFError, BadZipFile):
         return False
 

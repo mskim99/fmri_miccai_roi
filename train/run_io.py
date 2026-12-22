@@ -7,12 +7,22 @@ import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-
-VARIANTS = ("cd", "c", "c2")
+VARIANTS = ("cd", "c", "c2", "v143", "v144b")
+DECODER_FORMAT = "roi-prism-v14-v1"
 
 
 def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def check_decoder_run(root):
+    """Reject older decoder runs before caching DINO or initializing the flow."""
+    path = root / "manifest.json"
+    if path.is_file() and read_json(path).get("format") != DECODER_FORMAT:
+        raise ValueError(
+            f"Incompatible decoder manifest at {path}. V14 needs a fresh --out. "
+            "Reuse the G33 Bank and DINO features, then train a new decoder."
+        )
 
 
 def run_path(root, sub, mode, step, drop_roi=None, *, limit=0):

@@ -207,7 +207,7 @@ def load_pipeline(args):
 
 
 def _apply_flow_adapter(pipe, args):
-    """Merge D once per fresh pipeline. C and C-2 use the original structure flow."""
+    """Merge D once per fresh pipeline. All other variants use the original structure flow."""
     if args.variant not in VARIANTS:
         raise ValueError(f"Unknown generation variant {args.variant!r}. Choose from {VARIANTS}.")
     if args.variant != "cd":

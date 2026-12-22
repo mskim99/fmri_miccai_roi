@@ -15,6 +15,7 @@ from PIL import Image
 
 import evaluate
 import inference
+from preprocess import SYN
 from train import generation
 from train.g33_feat import TOKEN_SHAPE, split_for_v4
 
@@ -75,6 +76,14 @@ class GenerationTests(unittest.TestCase):
         with patch.dict(os.environ), patch.dict(sys.modules, {"trellis": None}):
             with self.assertRaisesRegex(ValueError, "trellis.repo"):
                 inference.check_trellis(SimpleNamespace(trellis_repo=None))
+
+    def test_v144b_uses_base_trellis_without_flow_or_openclip(self):
+        with patch.dict(sys.modules, {"train.flow": None, "open_clip": None}):
+            self._check_pretrained_pipeline("v144b")
+
+    def test_v143_uses_base_trellis_without_flow_or_openclip(self):
+        with patch.dict(sys.modules, {"train.flow": None, "open_clip": None}):
+            self._check_pretrained_pipeline("v143")
 
     def test_c_pretrained_image_pipeline_and_resume(self):
         self._check_pretrained_pipeline("c")
@@ -176,9 +185,15 @@ class GenerationTests(unittest.TestCase):
         for uid in "xy":
             np.save(args.pred / f"{uid}.npy", np.zeros(TOKEN_SHAPE, np.float16))
         ckpt = dict(
-            format="roi-prism-cd-v1",
+            format="roi-prism-v14-v1",
             variant="cd",
             step=9,
+            bank="digest",
+            subjects=["sub-0001"],
+            network=dict(width=8, clip_dim=8, n_subjects=1, adapter_dim=4),
+            model={"fixture": torch.zeros(1)},
+            classes=SYN,
+            text=torch.nn.functional.normalize(torch.randn(len(SYN), 8)),
             flow=dict(model=args.model, rank=1, alpha=2),
             lora={
                 f"blocks.0.cross_attn.{name}.lora_{factor}": torch.ones(1, 1)

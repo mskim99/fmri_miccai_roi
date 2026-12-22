@@ -26,14 +26,19 @@ class PredictionTests(unittest.TestCase):
         self.weights = self.root / "cd" / "decoder_3.pt"
         self.weights.parent.mkdir()
         self.bundle = dict(
-            format="roi-prism-cd-v1",
+            format="roi-prism-v14-v1",
             variant="cd",
             step=3,
             flow=dict(model="synthetic", rank=4, alpha=2.0),
             lora={"adapter": torch.zeros(4, 4)},
+            bank="digest",
+            network=dict(width=8, clip_dim=8, n_subjects=1, adapter_dim=4),
+            subjects=["sub-0001"],
+            model={"fixture": torch.zeros(1)},
         )
 
     def test_decoder_requires_the_matching_variant_and_flow_state(self):
+        self.bundle.update(classes=SYN, text=F.normalize(torch.randn(len(SYN), 8)))
         torch.save(self.bundle, self.weights)
         self.assertEqual(load_decoder(self.weights, "cd", 3)["step"], 3)
         for variant, step in (("c", 3), ("c2", 3), ("cd", 4)):
@@ -41,6 +46,9 @@ class PredictionTests(unittest.TestCase):
                 load_decoder(self.weights, variant, step)
         for changes in (
             dict(format="legacy"),
+            dict(network=None),
+            dict(network=self.bundle["network"] | {"adapter_dim": 0}),
+            dict(text=torch.zeros(len(SYN), 8)),
             dict(flow={"model": "synthetic"}),
             dict(lora={}),
             dict(variant="c", lora=None),
@@ -53,17 +61,23 @@ class PredictionTests(unittest.TestCase):
         torch.save(self.bundle | dict(variant="c", flow=None, lora=None), self.weights)
         self.assertIsNone(load_decoder(self.weights, "c", 3)["lora"])
 
+    def test_v13_decoder_rejected_before_reading_bank_or_test_data(self):
+        torch.save(self.bundle | {"format": "roi-prism-cd-v1"}, self.weights)
+        args = SimpleNamespace(out=self.root, variant="cd", steps=3)
+        with patch("train.g33_bank.load_bank", side_effect=AssertionError("Bank accessed")):
+            with self.assertRaisesRegex(ValueError, "V14 decoder"):
+                predict(args)
+
     def test_c2_rejects_clip_and_flow_metadata_and_relabeling(self):
         network = dict(width=8, clip_dim=None, n_subjects=1, adapter_dim=4)
         bundle = self.bundle | dict(
             variant="c2",
             flow=None,
             lora=None,
-            bank="digest",
             network=network,
-            subjects=["sub-0001"],
-            model={},
         )
+        torch.save(bundle, self.weights)
+        self.assertIsNone(load_decoder(self.weights, "c2", 3)["network"]["clip_dim"])
         for changes in (
             dict(variant="c"),
             dict(network=network | {"clip_dim": 8}),
@@ -133,7 +147,9 @@ class PredictionTests(unittest.TestCase):
             predict(args)
             verify_predictions(folder, weights, uids)
             self.assertEqual(folder.parent.name, f"{variant}_step_3_drop_V2")
-            self.assertEqual(read_json(folder / "manifest.json")["v4_mode"], variant)
+            manifest = read_json(folder / "manifest.json")
+            self.assertEqual(manifest["v4_mode"], variant)
+            self.assertEqual(manifest["decoder_format"], "roi-prism-v14-v1")
             other = "c" if variant == "c2" else "c2"
             with self.assertRaises(ValueError):
                 verify_predictions(folder, self.root / other / weights.name, uids)
