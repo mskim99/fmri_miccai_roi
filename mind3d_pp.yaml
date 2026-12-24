@@ -5,7 +5,7 @@ paths:
   workspace: ~/fmri_prism_work
   data: /data/jionkim/fMRI-Shape
   targets: /data/jionkim/shape_targets
-  outputs: /data/jionkim/fmri_outputs/clip_roi_dino_lora
+  # outputs: /data/jionkim/fmri_outputs/roi_dino_lora_v145b
   default_encoder: /data/jionkim/ukb_encoder.pt
   encoder: null                 # 공통 .pt
   encoders: null                # 피험자별 sub01_encoder.pt 등의 폴더
@@ -62,34 +62,30 @@ method_a:
   bf16: true                    # 지원하는 CUDA 장치에서만 사용
 
 method_cd:
-  variant: cd
-  # out: /data/jionkim/fmri_outputs/roi_v14
-
+  variant: v146ab
   subjects: [sub-0001, sub-0006, sub-0007]
+
   gpu: 0
+  g33_bs: 8
+
   steps: 4000
-  bs: 3
-  accum: 8
+  paired_bs: 6
+  paired_accum: 4
+
+  seed: 1
+  hold: 0.0
+
+  val_every: 250
+  log_every: 50
   save_every: 500
 
+  decoder_width: 256
+  adapter_dim: 32
   decoder_lr: 0.0003
-  flow_lr: 1.0e-5
 
-  rank: 64
-  alpha: 64.0
-
-  sem_weight: 0.1
-  app_weight: 0.1
-  global_weight: 1.0
-  residual_weight: 1.0
-  flow_weight: 1.0
-
-  grad_ckpt: true
+  cache_dino: true
+  dino_on_gpu: false
   bf16: true
-
-v144b:
-  # out: /data/jionkim/fmri_outputs/clip_roi_dino_v143
-  clip_rank: 8
 
 trellis:
   image_model: /data/jionkim/TRELLIS/TRELLIS-image-large

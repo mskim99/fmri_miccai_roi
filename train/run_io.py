@@ -7,7 +7,40 @@ import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-VARIANTS = ("cd", "c", "c2", "v143", "v144b")
+SEMANTIC_LABELS = {
+    "v145a": "V14-5A",
+    "v145b": "V14-5B",
+    "v145ab": "V14-5A+B",
+    "v146b": "V14-6B",
+    "v146random": "V14-6 random groups",
+    "v146ab": "V14-6A+B",
+    "v146abc": "V14-6A+B+C",
+    "v147a": "V14-7A",
+    "v147ab": "V14-7A+B",
+    "v148a": "V14-8A",
+    "v148ab": "V14-8A+B",
+    "v149a2": "V14-9A-2",
+    "v149a3": "V14-9A-3",
+    "v1410a": "V14-10A",
+    "v1410ab": "V14-10A+B",
+    "v1411a": "V14-11A",
+    "v1411ab": "V14-11A+B",
+}
+SEMANTIC_VARIANTS = tuple(SEMANTIC_LABELS)
+V145_VARIANTS = ("v145a", "v145b", "v145ab")
+GROUP_VARIANTS = ("v146random", "v146ab", "v146abc")
+V146_VARIANTS = ("v146b", *GROUP_VARIANTS)
+V147_VARIANTS = ("v147a", "v147ab")
+V148_VARIANTS = ("v148a", "v148ab")
+V149_VARIANTS = ("v149a2", "v149a3")
+V1410_VARIANTS = ("v1410a", "v1410ab")
+V1411_VARIANTS = ("v1411a", "v1411ab")
+PATCH_VARIANTS = (*V1410_VARIANTS, *V1411_VARIANTS)
+DIRECT_VARIANTS = (*V149_VARIANTS, *PATCH_VARIANTS)
+CLS_VARIANTS = ("v149a3", *PATCH_VARIANTS)
+# These runs own their G33 Bank and share only precomputed DINO targets.
+ISOLATED_VARIANTS = (*V147_VARIANTS, *V148_VARIANTS, *DIRECT_VARIANTS)
+TRACED_VARIANTS = VARIANTS = SEMANTIC_VARIANTS
 DECODER_FORMAT = "roi-prism-v14-v1"
 
 
@@ -16,17 +49,17 @@ def read_json(path):
 
 
 def check_decoder_run(root):
-    """Reject older decoder runs before caching DINO or initializing the flow."""
+    """Reject older decoder runs before caching DINO."""
     path = root / "manifest.json"
     if path.is_file() and read_json(path).get("format") != DECODER_FORMAT:
         raise ValueError(
             f"Incompatible decoder manifest at {path}. V14 needs a fresh --out. "
-            "Reuse the G33 Bank and DINO features, then train a new decoder."
+            "Build a fresh G33 Bank and verify the DINO features, then train a new decoder."
         )
 
 
 def run_path(root, sub, mode, step, drop_roi=None, *, limit=0):
-    prefix = "" if mode == "individual" else f"{mode}_"
+    prefix = f"{mode}_"
     suffix = f"_drop_{drop_roi}" if drop_roi else ""
     if limit:
         suffix += f"_n{limit}"

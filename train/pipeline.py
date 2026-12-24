@@ -12,6 +12,14 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from train.run_io import (
+    ISOLATED_VARIANTS,
+    SEMANTIC_LABELS,
+    V146_VARIANTS,
+    V147_VARIANTS,
+    V148_VARIANTS,
+    DIRECT_VARIANTS,
+    V1410_VARIANTS,
+    PATCH_VARIANTS,
     VARIANTS,
     check_decoder_run,
     fingerprint,
@@ -22,7 +30,7 @@ from train.run_io import (
 )
 
 CHAIN = "g33-v4-a12"
-STAGES = ("g33", "v4", "gen", "a12")
+STAGES = ("g33", "v4", "v4-predict", "gen", "a12")
 EXTERNAL = {"gen", "a12", "render", "check-trellis"}
 BASE = Path(__file__).resolve().parents[1]
 
@@ -41,79 +49,53 @@ def validate_training(a):
         raise ValueError("Choose a seed in [0, 2**32)")
     if a.decoder_width < 2 or a.adapter_dim < 1:
         raise ValueError("Expected decoder_width >= 2 and adapter_dim >= 1")
+    base_steps = getattr(a, "base_steps", None)
+    base_path = getattr(a, "base_checkpoint", None)
+    if base_steps is not None or base_path is not None:
+        if a.variant != "v1411ab" or (base_steps is not None and base_path is not None):
+            raise ValueError("Only v1411ab accepts one of --base-steps or --base-checkpoint.")
+        if base_steps is not None and base_steps < 1:
+            raise ValueError("Use a positive --base-steps to train the v149a3 base.")
     weights = (a.dino_weight, a.global_weight, a.residual_weight)
     active = a.dino_weight and (a.global_weight or a.residual_weight)
-    if a.variant == "v144b":
-        if not active or not 0 < a.sem_weight < math.inf:
-            raise ValueError("V14-4B needs both semantic and DINO objectives.")
-        if type(a.clip_rank) is not int or a.clip_rank < 1:
-            raise ValueError("V14-4B needs a positive integer --clip-rank.")
-    elif a.variant != "c2":
-        weights += (a.sem_weight, a.app_weight)
-        active = active or a.sem_weight or a.app_weight or a.variant == "cd"
-    if a.variant != "c2" and not 0 < a.logit_scale < math.inf:
+    if not active or not 0 < a.sem_weight < math.inf:
+        raise ValueError(f"{SEMANTIC_LABELS[a.variant]} needs both semantic and DINO objectives.")
+    if a.variant in DIRECT_VARIANTS:
+        if getattr(a, "clip_rank", None) is not None:
+            raise ValueError(
+                f"Omit --clip-rank for {a.variant}. It uses frozen CLIP prototypes only."
+            )
+    elif type(a.clip_rank) is not int or a.clip_rank < 1:
+        raise ValueError("Use a positive integer --clip-rank.")
+    if not 0 < a.logit_scale < math.inf:
         raise ValueError("Use a positive finite logit_scale")
-    if not active or not all(math.isfinite(w) and w >= 0 for w in weights):
-        raise ValueError("Use nonnegative finite weights and at least one active objective")
+    if not all(math.isfinite(w) and w >= 0 for w in weights):
+        raise ValueError("Use nonnegative finite weights")
+    if a.variant in (*V147_VARIANTS, *V148_VARIANTS, *PATCH_VARIANTS) and not a.residual_weight:
+        raise ValueError(f"{SEMANTIC_LABELS[a.variant]} requires a positive --residual-weight.")
+    if getattr(a, "paired", False) and a.bs % 2:
+        raise ValueError("Paired training needs an even --bs, e.g. --bs 6 --accum 4.")
+    if a.variant == "v146abc" and not getattr(a, "paired", False):
+        raise ValueError("v146abc requires --paired for the within-category objective.")
     if not 0 < a.decoder_lr < math.inf:
         raise ValueError("Use a positive finite decoder_lr")
-    if a.variant == "v143":
-        if (
-            type(a.branch_steps) is not int
-            or type(a.geometry_steps) is not int
-            or a.branch_steps < 1
-            or a.geometry_steps < 1
-            or a.steps <= a.branch_steps + a.geometry_steps
-        ):
-            raise ValueError(
-                "V14-3 needs --branch-steps >= 1, --geometry-steps >= 1 and at least one "
-                "joint step. For a three-step smoke test, use --branch-steps 1 "
-                "--geometry-steps 1 --steps 3."
-            )
-        if any(type(r) is not int or r < 1 for r in (a.clip_rank, a.decoder_rank)):
-            raise ValueError("Use positive integer --clip-rank and --decoder-rank.")
-        if a.decoder_rank > a.decoder_width:
-            raise ValueError("V14-3 requires --decoder-rank <= --decoder-width.")
-        if not (a.sem_weight or a.app_weight):
-            raise ValueError("V14-3 needs an active CLIP objective during branch training.")
-        if not (a.dino_weight and (a.global_weight or a.residual_weight)):
-            raise ValueError("V14-3 needs an active DINO objective during geometry training.")
-    if a.variant == "cd":
-        if not all(0 < x < math.inf for x in (a.flow_lr, a.rank, a.alpha, a.flow_weight)):
-            raise ValueError(
-                "Use positive flow_lr, rank, alpha and flow_weight. Choose --variant c or c2 to skip D."
-            )
-        if not 0 <= a.tok_noise < math.inf or not 0 <= a.p_uncond <= 1:
-            raise ValueError("Expected tok_noise >= 0 and 0 <= p_uncond <= 1")
 
 
 def make_plan(a):
-    if a.command == "clip" and getattr(a, "variant", None) == "v144b":
-        raise ValueError("V14-4B builds text prototypes inside v4. Skip the clip image stage.")
     if a.command == CHAIN:
         stages = STAGES[STAGES.index(a.from_stage) : STAGES.index(a.to_stage) + 1]
         if not stages:
             raise ValueError("--from-stage must precede or equal --to-stage")
-        if (a.drop_roi or a.limit) and "gen" not in stages and "a12" not in stages:
+        if (a.drop_roi or a.limit) and not set(stages).intersection({"v4-predict", "gen", "a12"}):
             raise ValueError("ROI removal and --limit apply to test predictions only.")
+        if a.from_stage == "gen":
+            stages = ("v4-predict", *stages)
     else:
-        stages = [a.command]
+        stages = (a.command,)
     result = []
-    if (
-        "g33" not in stages
-        and ("v4" in stages or "v4-predict" in stages or "gen" in stages)
-        and getattr(a, "reuse_g33", None)
-    ):
-        result.append("g33")
     for name in stages:
         if name == "v4":
-            if a.variant not in ("c2", "v144b"):
-                result.append("clip")
             result.append("dino")
-            if a.variant == "cd":
-                result.append("shapes")
-        if name == "gen" and a.command == CHAIN:
-            result.append("v4-predict")
         result.append(name)
     return result
 
@@ -122,45 +104,63 @@ def _show(a, plan):
     log_line(" → ".join(plan))
     if hasattr(a, "out"):
         log_line(f"output = {a.out}")
-    if "g33" in plan and a.reuse_g33:
-        log_line(f"G33 | verify and copy {a.reuse_g33} | peers {a.peers} | no ViT")
-    elif "g33" in plan:
+    if "g33" in plan:
+        bank = "local"
+        if a.variant in ISOLATED_VARIANTS:
+            bank = "verify/resume this run's" if a.resume else "build a fresh"
         log_line(
-            f"G33 | peers {a.peers} | masks {a.atlas_dir or a.roi_masks} | bank source {a.reuse_bank or 'local'}"
+            f"G33 | {bank} Bank | peers {a.peers} | masks {a.atlas_dir or a.roi_masks} | hold={a.hold:g}"
         )
+        if a.variant in PATCH_VARIANTS:
+            log_line(
+                "[G33] ROI patch mean + ROI CLS + packed ViT patch tokens (fp16, original positions)"
+            )
         for sub, path in a.encoders.items():
             log_line(f"{sub} | {path}")
-    if "clip" in plan:
-        log_line(
-            f"CLIP | {a.clip_model} | {a.clip_pretrained} | {a.frames} | source {a.reuse_clip or 'local'}"
-        )
     if "dino" in plan:
         log_line(f"DINO | {a.dino} | {'read only' if a.dino_read_only else 'fill missing'}")
-    if "shapes" in plan:
-        log_line(
-            f"Shapes | zgt {a.zgt or a.out / 'zgt'} | voxels {a.voxels} | GT {a.gt_mesh} | skip corrupt OBJ {a.skip_corrupt_obj}"
-        )
     if "v4" in plan:
-        if a.variant == "v144b":
+        log_line(
+            f"{SEMANTIC_LABELS[a.variant]} | decoder width {a.decoder_width} | "
+            f"paired={a.paired} | hold={a.hold:g} | detail={a.variant in V146_VARIANTS} | "
+            f"direction={a.variant == 'v146abc'}"
+        )
+        if a.variant in V147_VARIANTS:
+            slots = 6 if a.variant == "v147ab" else 0
             log_line(
-                f"V14-4B | joint training 1–{a.steps:,} | ROI + semantic FiLM + DINO | "
-                f"width {a.decoder_width} | no appearance or flow"
+                f"[V4] Last patch block | 6 ROI tokens + {slots} instance tokens | V14-5A profile"
             )
+        if a.variant in V148_VARIANTS:
+            fusion = "middle + final" if a.variant == "v148ab" else "off"
             log_line(
-                f"CLIP text | {a.clip_model} | {a.clip_pretrained} | Q/V LoRA rank {a.clip_rank}"
+                f"[V4] V14-5A profile | 6 instance tokens | 8x8 spatial alignment | patch fusion={fusion}"
             )
-        elif a.variant == "v143":
-            joint = a.steps - a.branch_steps - a.geometry_steps
-            log_line(
-                f"V14-3 | new decoder, no previous run required | width {a.decoder_width} | "
-                f"CLIP rank {a.clip_rank} | decoder rank {a.decoder_rank}"
-            )
-            log_line(
-                f"V14-3 | branches {a.branch_steps} → geometry {a.geometry_steps} → joint {joint}"
-            )
+        if a.variant in DIRECT_VARIANTS:
+            source = "ROI patch means" if a.variant == "v149a2" else "per-ROI ViT CLS"
+            log_line(f"[V4] Semantic | {source} → ROI mean → L2 → linear projection → L2")
+            if a.variant == "v1411a":
+                log_line("[V4] V14-11A | spatially centered ViT update before the final exchange")
+            elif a.variant == "v1411ab":
+                base = a.out / a.variant
+                if a.resume and (base / "state_latest.pt").is_file():
+                    source = "resume frozen base from AB state"
+                elif getattr(a, "base_checkpoint", None):
+                    source = f"weights from {a.base_checkpoint}"
+                else:
+                    nbase = getattr(a, "base_steps", None) or a.steps
+                    source = f"fit in-run v149a3 first, {nbase:,} additional steps"
+                log_line(f"[V4] V14-11A+B | {source} | frozen base + centered residual decoder")
+            elif a.variant in V1410_VARIANTS:
+                location = (
+                    "late spatial refinement" if a.variant == "v1410ab" else "early ROI fusion"
+                )
+                log_line(f"[V4] ViT patch cross-attention | Profile: {location}")
+            else:
+                log_line("[V4] V14-5A global/patch decoder")
+            log_line(f"CLIP | {a.clip_model} | {a.clip_pretrained} | frozen text prototypes only")
         else:
             log_line(
-                f"V14 | ROI content + profile | 2 global-local blocks | width {a.decoder_width}"
+                f"CLIP text | {a.clip_model} | {a.clip_pretrained} | Q/V LoRA rank {a.clip_rank}"
             )
         total = a.bs * a.accum * a.steps
         n, r = divmod(total, len(a.subs))
@@ -175,20 +175,15 @@ def _show(a, plan):
         log_line(f"TRELLIS environment | {a.trellis_python or sys.executable} | GPU {a.gpu}")
 
 
-def _external(a, stage):
-    return stage in EXTERNAL or stage == "shapes" or (stage == "v4" and a.variant == "cd")
-
-
 def needs_trellis(a, plan):
-    return any(_external(a, stage) for stage in plan)
+    return bool(EXTERNAL.intersection(plan))
 
 
 def _worker_env(a, stage):
     env = os.environ.copy()
     python = sys.executable
-    if _external(a, stage):
+    if stage in EXTERNAL:
         python = a.trellis_python or python
-    if stage in EXTERNAL or (_external(a, stage) and a.device != "cpu"):
         visible = env.get("CUDA_VISIBLE_DEVICES")
         if visible is not None:
             devices = visible.split(",")
@@ -202,22 +197,65 @@ def _worker_env(a, stage):
 
 
 def execute(a, plan):
+    if getattr(a, "variant", None) in PATCH_VARIANTS and any(
+        stage in plan for stage in ("g33", "v4", "v4-predict")
+    ):
+        # Fail before building the Bank if a partial overlay is missing the decoder.
+        required = ["g33_encoder", "g33_bank", "g33_feat", "roi_layers", "roi_masks", "model"]
+        if "v4" in plan or "v4-predict" in plan:
+            required += [
+                "semantic_decoder",
+                "v4_decoder",
+                "roi_bank",
+                "clip_block",
+                "patch_refinement",
+            ]
+        if "v4" in plan:
+            required += ["v4_train", "v4_sampling"]
+            if a.variant == "v1411ab":
+                required += ["v1411_base", "v4_predict"]
+        if "v4-predict" in plan:
+            required.append("v4_predict")
+        missing = [
+            f"train/{name}.py" for name in required if not (BASE / "train" / f"{name}.py").is_file()
+        ]
+        if missing:
+            raise FileNotFoundError(
+                f"Incomplete {SEMANTIC_LABELS[a.variant]} installation. Restore "
+                + ", ".join(missing)
+            )
     _show(a, plan)
     if a.dry_run:
         return
     if plan == ["test"]:
         subprocess.run(
-            [sys.executable, "-B", "-m", "unittest", "discover", "-s", "test", "-v"],
-            cwd=BASE,
-            check=True,
+            [sys.executable, "-B", "-m", "unittest", "discover", "-v"], cwd=BASE, check=True
         )
         return
     if "v4" in plan:
         check_decoder_run(a.out / a.variant)
+        if a.variant == "v1411ab":
+            from train.v1411_base import base_plan
+
+            base_plan(a)  # Reject missing or incompatible source files before the first ViT scan.
         if "g33" not in plan and not (a.out / "roi_bank/ready.json").is_file():
             raise FileNotFoundError(f"Run g33 before v4 in {a.out}")
+        if "g33" not in plan and a.variant in ISOLATED_VARIANTS:
+            bank = read_json(a.out / "roi_bank/manifest.json")
+            if bank.get("variant") != a.variant or bank.get("run_root") != str(a.out.resolve()):
+                raise ValueError(f"Build a new {a.variant} G33 Bank with a fresh --out.")
         if (a.out / a.variant / "state_latest.pt").exists() and not a.resume:
             raise FileExistsError("Existing training state. Use --resume or a separate --out.")
+        if getattr(a, "paired", False):
+            # Reject unpairable splits before the first ViT batch is run.
+            from preprocess import SYN, read_keys
+            from train.g33_feat import split_keys
+            from train.v4_sampling import CategoryPairSampler
+
+            keys = read_keys(a.data_root, "train")
+            fit, _ = split_keys(keys, a.hold)
+            by_uid = {k.split("/")[1]: SYN.index(k.split("/")[0]) for k in keys}
+            CategoryPairSampler(len(a.subs), [by_uid[uid] for uid in fit], a.seed)
     # Isolate the vision teachers from the trainer. Each child releases its full
     # CUDA context before the next model is loaded, including on a single GPU.
     for stage in plan:
@@ -241,17 +279,11 @@ def _restore_args(payload):
         "frames",
         "out",
         "bank_dir",
+        "base_checkpoint",
         "atlas_dir",
         "roi_masks",
         "dino",
         "glb",
-        "reuse_g33",
-        "reuse_v12",
-        "reuse_bank",
-        "reuse_clip",
-        "zgt",
-        "voxels",
-        "gt_mesh",
         "trellis_repo",
     ):
         if getattr(a, name, None):
@@ -265,6 +297,10 @@ def _dino(a):
     from preprocess import _exclude_test, read_keys
     from train.g33_feat import _valid_token
 
+    # Keep the same read-only guarantee when invoked directly as a worker.
+    read_only = getattr(a, "variant", None) in ISOLATED_VARIANTS or getattr(
+        a, "dino_read_only", False
+    )
     train = [k.split("/")[1] for k in read_keys(a.data_root, "train")]
     _exclude_test(a.data_root, train)
     recipe = a.dino / "roi_prism_dino.json"
@@ -285,7 +321,7 @@ def _dino(a):
         if not path.exists():
             missing.append(uid)
     log_line(f"[DINO] {len(train) - len(missing)}/{len(train)} ready | {len(missing)} missing")
-    if getattr(a, "dino_read_only", False) and missing:
+    if read_only and missing:
         raise FileNotFoundError(
             f"Read-only DINO cache is missing {len(missing)} training UIDs. "
             f"First missing file: {a.dino / (missing[0] + '.npy')}. Check --dino."
@@ -294,7 +330,7 @@ def _dino(a):
         log_line(
             "[DINO] 기존 캐시의 크기와 유한값을 검증했습니다. 원본 뷰와 임계값은 기존 설정을 확인하세요."
         )
-    elif not recipe.exists() and not getattr(a, "dino_read_only", False):
+    elif not recipe.exists() and not read_only:
         from train.run_io import write_report
 
         write_report(recipe, settings)
@@ -374,15 +410,7 @@ def _correct(a):
 
 
 def _worker(stage, a):
-    if stage in ("shapes", "v4") and _external(a, stage) and a.device != "cpu":
-        # The TRELLIS worker sees just one device after CUDA_VISIBLE_DEVICES.
-        a.device = "cuda:0"
     if stage == "g33":
-        if getattr(a, "reuse_g33", None):
-            from train.g33_bank import reuse_g33
-
-            return reuse_g33(a, a.reuse_g33)
-
         import torch
         from omegaconf import OmegaConf
 
@@ -393,16 +421,8 @@ def _worker(stage, a):
         a.encoder_config = OmegaConf.create(a.encoder_config)
         a.bs = a.g33_bs
         run_g33(a)
-    elif stage == "clip":
-        from train.clip_targets import prepare_clip
-
-        prepare_clip(a)
     elif stage == "dino":
         _dino(a)
-    elif stage == "shapes":
-        from train.shape_targets import prepare_shapes
-
-        prepare_shapes(a)
     elif stage == "v4":
         from train.v4_train import train
 

@@ -1,14 +1,10 @@
 #!/usr/bin/env python3
-"""Score saved V14-4B, V14-3, C+D, C, C-2, Method A or individual/shared V4 results independently.
+"""Score saved V14-5 and V14-6 meshes and renders independently of training.
 
-    python evaluate_v4.py --mode v144b --stage both --render-missing
-    python evaluate_v4.py --mode v143 --stage both --render-missing
-    python evaluate_v4.py --mode cd --stage raw --check-files
-    python evaluate_v4.py --mode cd --stage both --render-missing
-    python evaluate_v4.py --mode c --drop-roi V1
-    python evaluate_v4.py --mode c2 --stage both --basic
-    python evaluate_v4.py --root /path/to/v12 --mode method_a --steps 4000
-    python evaluate_v4.py --root /path/to/v11 --mode shared --steps 4000
+    python evaluate_v4.py --mode v146ab --stage raw --check-files
+    python evaluate_v4.py --mode v146abc --stage both --render-missing
+    python evaluate_v4.py --mode v145a --stage both --basic
+    python evaluate_v4.py --root /path/to/experiment --mode auto --steps 4000
 
 The evaluator reads the full ordered test split directly. Use --root to select
 an experiment independently of the training configuration. Each new report
@@ -35,8 +31,6 @@ from zipfile import BadZipFile
 from train.run_io import VARIANTS, read_json, run_path
 
 BASE = Path(__file__).resolve().parent
-ROI_MODES = (*VARIANTS, "method_a")
-MODES = (*ROI_MODES, "individual", "shared")
 
 
 def options():
@@ -53,7 +47,7 @@ def options():
     p.add_argument(
         "--mode",
         "--v4-mode",
-        choices=(*MODES, "auto"),
+        choices=(*VARIANTS, "auto"),
         default="auto",
         help="Auto selects the unique mode with generation outputs for all requested subjects.",
     )
@@ -105,21 +99,11 @@ def options():
     )
     p.add_argument("--reports", type=Path, help="Parent of new timestamped report directory")
     a = p.parse_args()
-    if a.drop_roi and a.mode not in ("auto", *ROI_MODES):
-        p.error(f"--drop-roi is only available for {', '.join(ROI_MODES)}.")
     if (a.steps is not None and a.steps <= 0) or a.samples < 2 or a.trials < 1:
         p.error("Use positive steps, at least 2 samples and at least 1 trial.")
     if min(a.seed, a.gpu, a.log_every) < 0 or (a.round is not None and a.round < 1):
         p.error("Invalid seed, GPU, log interval or A12 round.")
     return a
-
-
-def training_path(root, sub, mode):
-    if mode in ROI_MODES:
-        return root / mode
-    if mode == "shared":
-        return root / "v4_shared"
-    return root / sub / "v4"
 
 
 def actual_mode(root, subs, step, requested, drop_roi=None):
@@ -129,7 +113,7 @@ def actual_mode(root, subs, step, requested, drop_roi=None):
         m: [
             s for s in subs if not (run_path(root, s, m, step, drop_roi) / "gen/uids.txt").is_file()
         ]
-        for m in (ROI_MODES if drop_roi else MODES)
+        for m in VARIANTS
     }
     found = [m for m, absent in missing.items() if not absent]
     if not found:
@@ -146,7 +130,7 @@ def actual_mode(root, subs, step, requested, drop_roi=None):
     return found[0]
 
 
-def training_snapshot(train_dir, dst, step, sub, mode):
+def training_snapshot(train_dir, dst, step, sub):
     # Keep the recorded step, even if state_latest.pt has since advanced.
     info = {"directory": str(train_dir), "step": step}
     dst.mkdir(parents=True, exist_ok=True)
@@ -160,46 +144,35 @@ def training_snapshot(train_dir, dst, step, sub, mode):
         if row:
             info["log_row"] = row
             info["seen"] = row.get("seen_" + sub)
-    if (dst / "manifest.json").is_file():
-        data = read_json(dst / "manifest.json")
-        if mode == "individual" and data.get("bs") and data.get("accum"):
-            info["nominal_samples"] = step * int(data["bs"]) * int(data["accum"])
     return info
 
 
 def generation_metadata(run, sub, mode, step, uids, drop_roi=None):
     """Match each predicted condition to its generation run before scoring."""
     gen_path, pred_path = run / "gen/manifest.json", run / "pred/manifest.json"
-    roi = mode in ROI_MODES
-    if roi:
-        for path in (gen_path, pred_path):
-            if not path.is_file():
-                raise ValueError(f"Missing {path}. Check the prediction and generation exports.")
-    gen = read_json(gen_path) if gen_path.is_file() else {}
-    if gen.get("uids", uids) != uids:
+    for path in (gen_path, pred_path):
+        if not path.is_file():
+            raise ValueError(f"Missing {path}. Check the prediction and generation exports.")
+    gen = read_json(gen_path)
+    required = ("uids", "model", "seed", "texture_size", "simplify", "decoder", "tokens")
+    if any(k not in gen for k in required) or not gen["decoder"] or not gen["tokens"]:
+        raise ValueError(f"Incomplete {mode} generation metadata in {gen_path}")
+    if gen["uids"] != uids:
         raise ValueError(f"Test order mismatch in {gen_path}")
-    if roi:
-        required = ("uids", "model", "seed", "texture_size", "simplify", "decoder", "tokens")
-        if any(k not in gen for k in required) or not gen["decoder"] or not gen["tokens"]:
-            raise ValueError(f"Incomplete {mode} generation metadata in {gen_path}")
-    if mode in VARIANTS:
-        expected = dict(variant=mode, subject=sub, step=step, drop_roi=drop_roi)
-        if any(k not in gen or gen[k] != v for k, v in expected.items()):
-            raise ValueError(f"Inconsistent {mode} generation metadata in {gen_path}")
-    if pred_path.is_file():
-        pred = read_json(pred_path)
-        if (
-            pred.get("subject") != sub
-            or pred.get("step") != step
-            or pred.get("uids") != uids
-            or pred.get("run", run.name) != run.name
-            or pred.get("v4_mode", "individual") != mode
-            or pred.get("drop_roi") != drop_roi
-            or gen.get("drop_roi", drop_roi) != drop_roi
-            or (roi and pred.get("decoder") != gen["decoder"])
-            or (not roi and gen.get("ss_ft") and pred.get("ft_hash") != gen["ss_ft"])
-        ):
-            raise ValueError(f"Inconsistent prediction metadata in {pred_path}")
+    expected = dict(variant=mode, subject=sub, step=step, drop_roi=drop_roi)
+    if any(k not in gen or gen[k] != v for k, v in expected.items()):
+        raise ValueError(f"Inconsistent {mode} generation metadata in {gen_path}")
+    pred = read_json(pred_path)
+    if (
+        pred.get("subject") != sub
+        or pred.get("step") != step
+        or pred.get("uids") != uids
+        or pred.get("run", run.name) != run.name
+        or pred.get("v4_mode") != mode
+        or pred.get("drop_roi") != drop_roi
+        or pred.get("decoder") != gen["decoder"]
+    ):
+        raise ValueError(f"Inconsistent prediction metadata in {pred_path}")
     return gen
 
 
@@ -372,11 +345,9 @@ def main():
     original_cameras = set()
     for sub in subs:
         run = run_path(root, sub, mode, step, a.drop_roi)
-        train_dir = training_path(root, sub, mode)
+        train_dir = root / mode
         meta_dir = dst / "source" / sub
-        metadata["training"][sub] = training_snapshot(
-            train_dir, meta_dir / "train", step, sub, mode
-        )
+        metadata["training"][sub] = training_snapshot(train_dir, meta_dir / "train", step, sub)
         uid_file = run / "gen/uids.txt"
         if not uid_file.is_file():
             raise ValueError(
@@ -388,10 +359,8 @@ def main():
                 f"{uid_file} differs from the full, ordered test list. Check the split and --limit."
             )
         gen = generation_metadata(run, sub, mode, step, uids, a.drop_roi)
-        common = ("model", "seed", "texture_size", "simplify", "text")
-        if mode in ROI_MODES:
-            common += ("decoder",)
-        settings.add(tuple(gen.get(k) for k in common))
+        common = ("model", "seed", "texture_size", "simplify", "decoder")
+        settings.add(tuple(gen[k] for k in common))
         ext = run / "a12/external"
         meta = {"run": run, "generation": gen}
         metadata["generated"][sub] = meta

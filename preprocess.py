@@ -191,12 +191,12 @@ def stimulus_foreground(path, threshold=235):
 
 def target_brightness(data_root, frames, view=0, threshold=235, *, hold=0):
     """Mean RGB level over training objects, excluding test and held-out UIDs."""
-    from train.g33_feat import split_for_v4
+    from train.g33_feat import split_keys
 
     uids = [key.split("/")[1] for key in read_keys(data_root, "train")]
     if (data_root / "annotations/core_test_list.txt").exists():
         _exclude_test(data_root, uids)
-    train, _ = split_for_v4(uids, hold)
+    train, _ = split_keys(read_keys(data_root, "train"), hold)
     values = [stimulus_foreground(frames / uid / f"{view}.png", threshold).mean() for uid in train]
     return float(np.mean(values))
 

@@ -1,4 +1,4 @@
-"""Standalone DINOv2 targets and TRELLIS generation from predicted C, C-2 or C+D tokens."""
+"""Standalone DINOv2 targets and TRELLIS generation from predicted V14-5 and V14-6 tokens."""
 
 from __future__ import annotations
 
@@ -206,27 +206,6 @@ def load_pipeline(args):
     return pipe
 
 
-def _apply_flow_adapter(pipe, args):
-    """Merge D once per fresh pipeline. All other variants use the original structure flow."""
-    if args.variant not in VARIANTS:
-        raise ValueError(f"Unknown generation variant {args.variant!r}. Choose from {VARIANTS}.")
-    if args.variant != "cd":
-        return
-    from train.flow import apply_adapters
-    from train.v4_predict import load_decoder
-
-    ckpt = load_decoder(args.weights, args.variant, args.steps)
-    flow = ckpt["flow"]
-    if flow["model"] != str(args.model):
-        raise ValueError(
-            f"C+D requires TRELLIS model {flow['model']!r} from {args.weights}, "
-            f"received {args.model!r}."
-        )
-    apply_adapters(
-        pipe.models["sparse_structure_flow_model"], ckpt["lora"], flow["rank"], flow["alpha"]
-    )
-
-
 def _tokens(path):
     """Validate the sole conditioning input, including the CLS and register tokens."""
     x = np.load(path, allow_pickle=False)
@@ -270,14 +249,14 @@ def _export_mesh(pipe, tokens, target, args):
 
 
 def generation_pipeline(args):
-    """Share one lazily adapted pipeline across all subjects of this checkpoint."""
+    """Share one lazy TRELLIS pipeline across all subjects of this checkpoint."""
     from functools import cache
 
     @cache
     def get():
-        pipe = load_pipeline(args)
-        _apply_flow_adapter(pipe, args)
-        return pipe
+        if args.variant not in VARIANTS:
+            raise ValueError(f"Unknown generation variant {args.variant!r}")
+        return load_pipeline(args)
 
     return get
 

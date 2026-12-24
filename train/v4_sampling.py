@@ -1,5 +1,6 @@
 """Balanced sampling of subject and training-object indices for shared V4."""
 
+from hashlib import sha256
 from random import Random
 
 
@@ -65,9 +66,66 @@ class BalancedSampler:
         if (
             not isinstance(state, dict)
             or state.keys() != expected.keys()
-            or any(type(value) is not int for value in state.values())
+            or any(type(state[key]) is not type(value) for key, value in expected.items())
             or state["drawn"] < 0
             or any(state[key] != expected[key] for key in expected if key != "drawn")
         ):
             raise ValueError("Invalid or incompatible V4 sampler state.")
         self.drawn = state["drawn"]
+
+
+class CategoryPairSampler(BalancedSampler):
+    """Keep adjacent examples in one subject and category, visiting each UID once per epoch.
+
+    Pairing can be enabled on the 5A control as well as the detail variants.
+    Subject order changes after every round of pairs. Each round uses each subject once.
+    """
+
+    def __init__(self, n_subjects, labels, seed):
+        super().__init__(n_subjects, len(labels), seed)
+        self.by_class = {}
+        for index, label in enumerate(labels):
+            if type(label) is not int or label < 0:
+                raise ValueError("Paired sampling requires integer class indices.")
+            self.by_class.setdefault(label, []).append(index)
+        for label, members in self.by_class.items():
+            if len(members) % 2:
+                raise ValueError(
+                    f"Class {label} has {len(members)} training UIDs after the split. "
+                    "Use an even training count per class to pair each UID exactly once."
+                )
+        self.label_hash = sha256(str(list(labels)).encode("ascii")).hexdigest()
+
+    def _shuffle_epoch(self, epoch):
+        rng = Random((epoch << 32) | self.seed)
+        subjects = list(range(self.n_subjects))
+        orders = []
+        for subject in subjects:
+            order = []
+            for members in self.by_class.values():
+                shuffled = members.copy()
+                rng.shuffle(shuffled)
+                order.extend(zip(shuffled[::2], shuffled[1::2]))
+            rng.shuffle(order)
+            orders.append(order)
+        pairs = []
+        for index in range(self.n_objects // 2):
+            rng.shuffle(subjects)
+            for subject in subjects:
+                first, second = orders[subject][index]
+                pairs.extend(((subject, first), (subject, second)))
+        self._pairs = pairs
+        self._epoch = epoch
+
+    def draw(self, count):
+        if type(count) is not int or count % 2:
+            raise ValueError("Paired training requires an even microbatch size.")
+        return super().draw(count)
+
+    def state_dict(self):
+        return dict(super().state_dict(), version=2, label_hash=self.label_hash)
+
+    def load_state_dict(self, state):
+        if isinstance(state, dict) and type(state.get("drawn")) is int and state["drawn"] % 2:
+            raise ValueError("Cannot resume in the middle of a pair.")
+        super().load_state_dict(state)

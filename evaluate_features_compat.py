@@ -1,7 +1,7 @@
-"""ROI-Prism V13.3 and V14 feature evaluation, independent of TRELLIS, A12 and rendering.
+"""ROI-Prism V14-5 and V14-6 feature evaluation, independent of TRELLIS, A12 and rendering.
 
-Place next to V14-4B prism.py. Reads existing complete exports. Example:
-python evaluate_features_compat.py --config mind3d_pp.yaml --mode v144b --root /path/to/run --steps 4000 --gpu 0
+Run alongside prism.py and the analysis package. Reads existing complete exports. Example:
+python evaluate_features_compat.py --config mind3d_pp.yaml --mode v145ab --root /path/to/run --steps 4000 --gpu 0
 
 The reference is the DINO encoding of a single TEST stimulus view. The output
 measures decoder agreement with that representation, not 3D reconstruction
@@ -13,149 +13,23 @@ from __future__ import annotations
 
 import argparse
 import csv
-import hashlib
-import json
 import sys
 from datetime import datetime
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 import numpy as np
 
 import prism
 from preprocess import SYN, is_component, read_keys
 from train.g33_feat import read_dino
-from train.run_io import VARIANTS, fingerprint, read_json, record_run, run_path, write_report
-from train.v4_predict import verify_predictions
-
-NET = "dinov2_vitl14_reg"
-GLOBAL = 5  # CLS plus four registers, followed by 37 x 37 patches
-
-
-def reference_dir(args, cfg, keys, predictions):
-    """Create only evaluation references. User-provided targets are strictly read-only."""
-    uids = [k.split("/")[1] for k in keys]
-    c = cfg.config
-    view, thr = int(c.preprocessing.view), int(c.preprocessing.thr)
-    if not 0 <= view < 6 or not 1 <= thr <= 255:
-        raise ValueError("Check preprocessing.view and preprocessing.thr")
-    if args.gt_dino is not None:
-        folder = args.gt_dino.expanduser().resolve()
-        if any(folder == (pred / "tokens").resolve() for pred in predictions):
-            raise ValueError("A prediction directory cannot be the reference.")
-        missing = [u for u in uids if not (folder / f"{u}.npy").is_file()]
-        if missing:
-            raise FileNotFoundError(
-                f"{len(missing)} TEST references missing in {folder}, first {missing[0]}. "
-                "Omit --gt-dino to build the test cache from stimulus frames."
-            )
-        meta = folder / "manifest.json"
-        if meta.is_file():
-            info = read_json(meta)
-            if info.get("format") == "roi-prism-test-dino-v1" and (
-                info.get("keys") != keys
-                or info.get("view") != view
-                or info.get("threshold") != thr
-                or info.get("encoder") != NET
-            ):
-                raise ValueError(
-                    "Test reference metadata differs from annotations or preprocessing"
-                )
-        print("[GT] Using supplied test features. Verify their view, encoder and preprocessing.")
-        return folder
-
-    frames = (
-        Path(args.frames or c.paths.gt_views or Path(c.paths.targets) / "frames")
-        .expanduser()
-        .resolve()
-    )
-    files = [frames / u / f"{view}.png" for u in uids]
-    missing = [path for path in files if not path.is_file()]
-    if missing:
-        raise FileNotFoundError(
-            f"Missing {len(missing)} stimulus images, first {missing[0]}. "
-            "Set --frames to the stimulus frame root or supply --gt-dino."
-        )
-    recipe = dict(
-        format="roi-prism-test-dino-v1",
-        encoder=NET,
-        keys=keys,
-        view=view,
-        threshold=thr,
-        images=fingerprint(files),
-    )
-    digest = hashlib.sha256(json.dumps(recipe, sort_keys=True).encode()).hexdigest()[:16]
-    base = args.cache_dir or Path(c.paths.targets) / "dino_eval_test"
-    folder = base.expanduser().resolve() / digest
-    record_run(folder, recipe)
-    missing = [u for u in uids if not (folder / f"{u}.npy").is_file()]
-    print(f"[GT] view={view} cached={len(uids) - len(missing)}/{len(uids)} | {folder}", flush=True)
-    if missing:
-        from inference import run_dinov2
-
-        device = args.device or f"cuda:{args.gpu}"
-        with TemporaryDirectory() as tmp:
-            names = Path(tmp) / "test_uids.txt"
-            names.write_text("\n".join(missing) + "\n", encoding="utf-8")
-            run_dinov2(
-                argparse.Namespace(
-                    frames=frames,
-                    uid_list=names,
-                    limit=0,
-                    view=view,
-                    thr=thr,
-                    device=device,
-                    out=folder,
-                )
-            )
-    return folder
-
-
-def errors(pred, gt):
-    """Two unweighted MSEs matching train.v4_decoder.branch_losses."""
-    diff = np.subtract(pred, gt, dtype=np.float32)
-    local = diff[GLOBAL:]
-    mean = local.mean(axis=0, keepdims=True)
-    glob = np.concatenate((diff[:GLOBAL], mean), axis=0)
-    local -= mean
-    np.square(local, out=local)
-    return float(np.mean(glob * glob)), float(local.mean())
-
-
-def retrieval(pred_cls, gt_cls, classes):
-    """Paired cosine and predicted-to-reference identification, with ties."""
-
-    def normalize(x):
-        x = np.asarray(x, dtype=np.float64)
-        norm = np.linalg.norm(x, axis=1, keepdims=True)
-        if (norm == 0).any() or not np.isfinite(norm).all():
-            raise ValueError("Invalid or zero CLS vector")
-        return x / norm
-
-    similarity = normalize(pred_cls) @ normalize(gt_cls).T
-    same = classes[:, None] == classes[None, :]
-
-    def hits(scores):
-        tied = scores == scores.max(axis=1, keepdims=True)
-        return np.diag(tied).astype(float) / tied.sum(axis=1)
-
-    within = hits(np.where(same, similarity, -np.inf))
-    within[same.sum(axis=1) < 2] = np.nan
-    return np.diag(similarity).clip(-1, 1), hits(similarity), within
+from train.run_io import VARIANTS, fingerprint, run_path, write_report
+from analysis.inputs import read_logits, reference_dir, retrieval, verify_export
+from analysis.category_baseline import errors
 
 
 def semantic(folder, uids, labels, mode):
-    with np.load(folder / "analysis.npz", allow_pickle=False) as a:
-        if list(a["uids"]) != uids:
-            raise ValueError(f"Prediction UID order mismatch in {folder}")
-        if mode == "c2":
-            return None
-        if list(a["classes"]) != SYN:
-            raise ValueError(f"Class order mismatch in {folder}")
-        logits = a["logits"]
-    if logits.shape != (len(uids), len(SYN)) or not np.isfinite(logits).all():
-        raise ValueError(f"Invalid classification scores in {folder}")
-    return (logits.argmax(axis=1) == labels).astype(float)
+    logits = read_logits(folder / "analysis.npz", uids, mode)
+    return None if logits is None else (logits.argmax(axis=1) == labels).astype(float)
 
 
 def evaluate(folder, gt, uids, labels, mode):
@@ -237,42 +111,6 @@ def select_root(args, cfg, subs):
     return approved[0]
 
 
-def verify_export(folder, weights, uids, mode, step, sub, drop_roi):
-    """Validate the native V14 receipt or the original V13.3 C/C-2/CD receipt."""
-    meta = read_json(folder / "manifest.json")
-    expected = dict(subject=sub, v4_mode=mode, step=step, run=folder.parent.name, uids=uids)
-    if (
-        any(meta.get(key) != value for key, value in expected.items())
-        or meta.get("drop_roi") != drop_roi
-    ):
-        raise ValueError(f"Subject, mode, step, ROI or UID mismatch at {folder}")
-    if "decoder_format" in meta:
-        verify_predictions(folder, weights, uids)
-        return meta["decoder_format"]
-    if mode not in ("c", "c2", "cd"):
-        raise ValueError(f"Expected a V14 export at {folder}")
-    # V13.3 has no decoder_format in pred/manifest.json. Verify its original hashes,
-    # without loading a legacy decoder or writing anything into the experiment.
-    manifest = weights.parent / "manifest.json"
-    if manifest.is_file():
-        training = read_json(manifest)
-        if training.get("format") != "roi-prism-cd-v1" or training.get("variant") != mode:
-            raise ValueError(f"Unexpected legacy training manifest at {manifest}")
-    ready = read_json(folder / "ready.json")
-    hashes = ready.get("tokens", {})
-    if (
-        meta.get("decoder") != fingerprint([weights])
-        or ready.get("manifest") != fingerprint([folder / "manifest.json"])
-        or ready.get("analysis") != fingerprint([folder / "analysis.npz"])
-        or not isinstance(hashes, dict)
-        or list(hashes) != uids
-        or {p.stem for p in (folder / "tokens").glob("*.npy")} != set(uids)
-        or any(hashes[u] != fingerprint([folder / "tokens" / f"{u}.npy"]) for u in uids)
-    ):
-        raise ValueError(f"Inconsistent legacy receipt, checkpoint or tokens at {folder}")
-    return "roi-prism-cd-v1"
-
-
 def options():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     p.add_argument("--config", type=Path, default=prism.DEFAULT)
@@ -292,7 +130,7 @@ def options():
         default=[],
         help="Skip this experiment during search. Repeatable.",
     )
-    p.add_argument("--mode", default="v144b", choices=VARIANTS)
+    p.add_argument("--mode", default=None, choices=VARIANTS)
     p.add_argument(
         "--steps", type=int, nargs="+", default=[4000], help="Completed prediction steps"
     )
@@ -312,6 +150,7 @@ def options():
 def main():
     args = options()
     cfg = prism.Settings(args.config)
+    args.mode = args.mode or cfg.config.method_cd.variant
     subs = args.subs or prism.csv_option(cfg.config.method_cd.subjects)
     subs = [s.strip() for s in subs.split(",")]
     if len(set(subs)) != len(subs) or not all(map(is_component, subs)):

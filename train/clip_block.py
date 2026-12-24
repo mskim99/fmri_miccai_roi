@@ -1,4 +1,4 @@
-"""Self-contained OpenCLIP final blocks for the semantic and appearance queries."""
+"""Fixed CLIP category prototypes and optional final text block for semantic queries."""
 
 from __future__ import annotations
 
@@ -130,10 +130,10 @@ def _extract(tower, rank, causal):
     return spec, tail
 
 
-def _teacher(model_name, pretrained, rank):
+def _teacher(model_name, pretrained):
     """Build a frozen OpenCLIP model on CPU for first-time initialization only."""
-    if not model_name or not pretrained or type(rank) is not int or rank < 1:
-        raise ValueError("Specify a pretrained OpenCLIP model and positive LoRA rank")
+    if not model_name or not pretrained:
+        raise ValueError("Specify a pretrained OpenCLIP model")
     import open_clip
 
     return (
@@ -149,35 +149,49 @@ def _teacher(model_name, pretrained, rank):
     )
 
 
-def load_text(model_name, pretrained, rank):
-    """V14-4B uses only the fixed category prompts and a copy of the final text block."""
-    import open_clip
-    from train.clip_targets import _prompts, _unit
+def validate_text(text, classes, dim):
+    """Require one unit-length prototype per category in the canonical order."""
+    from preprocess import SYN
 
-    teacher = _teacher(model_name, pretrained, rank)
+    if (
+        type(dim) is not int
+        or dim < 2
+        or classes != SYN
+        or not isinstance(text, torch.Tensor)
+        or not text.is_floating_point()
+        or text.shape != (len(SYN), dim)
+        or not torch.allclose(text.float().norm(dim=-1), torch.ones(len(SYN)), atol=1e-4)
+    ):
+        raise ValueError("Invalid CLIP classes or text prototypes")
+
+
+@torch.no_grad()
+def _encode_prototypes(teacher, model_name, dim=None):
+    import open_clip
+    from preprocess import CLASSES, SYN
+
+    prompts = [f"a 3D object of {CLASSES[s]}" for s in SYN]
+    ids = open_clip.get_tokenizer(model_name)(prompts)
+    vectors = teacher.encode_text(ids).float().cpu()
+    if vectors.ndim != 2:
+        raise ValueError("Expected a matrix of CLIP category vectors")
+    text = F.normalize(vectors, dim=-1)
+    validate_text(text, SYN, vectors.size(1) if dim is None else dim)
+    return text
+
+
+def load_prototypes(model_name, pretrained):
+    """V14-9 uses the text tower once. Only unit-length category vectors survive."""
+    return _encode_prototypes(_teacher(model_name, pretrained), model_name)
+
+
+def load_text(model_name, pretrained, rank):
+    """Use only the fixed category prompts and a copy of the final text block."""
+    if type(rank) is not int or rank < 1:
+        raise ValueError("Specify a positive LoRA rank")
+    teacher = _teacher(model_name, pretrained)
     try:
         spec, tail = _extract(teacher, rank, causal=True)
     except (IndexError, TypeError, AttributeError) as exc:
         raise ValueError("Expected the standard OpenCLIP ViT-H-14 text tower") from exc
-
-    # Do not create training inputs from images. The teacher is released on return.
-    prompts = _prompts()
-    with torch.no_grad():
-        ids = open_clip.get_tokenizer(model_name)(prompts)
-        text = _unit(teacher.encode_text(ids), len(prompts), "text")
-    if text.size(1) != spec["out_dim"]:
-        raise ValueError("OpenCLIP text and projection widths disagree")
-    return spec, tail, text
-
-
-def load_pair(model_name, pretrained, rank):
-    """Load the teacher once on CPU for a fresh run. Keep only its two tails."""
-    teacher = _teacher(model_name, pretrained, rank)
-    try:
-        text_spec, text = _extract(teacher, rank, causal=True)
-        vision_spec, vision = _extract(teacher.visual, rank, causal=False)
-    except (IndexError, TypeError, AttributeError) as exc:
-        raise ValueError("Expected the standard OpenCLIP ViT-H-14 text and vision towers") from exc
-    if text.out_dim != vision.out_dim:
-        raise ValueError("CLIP text and image embedding dimensions differ")
-    return {"text": text_spec, "vision": vision_spec}, text, vision
+    return spec, tail, _encode_prototypes(teacher, model_name, spec["out_dim"])
