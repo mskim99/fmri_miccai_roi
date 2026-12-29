@@ -62,7 +62,7 @@ method_a:
   bf16: true                    # 지원하는 CUDA 장치에서만 사용
 
 method_cd:
-  variant: v146ab
+  # variant: v146ab
   subjects: [sub-0001, sub-0006, sub-0007]
 
   gpu: 0

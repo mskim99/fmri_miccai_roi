@@ -1,4 +1,4 @@
-"""Standalone DINOv2 targets and TRELLIS generation from predicted V14-5 and V14-6 tokens."""
+"""Standalone DINOv2 targets and TRELLIS generation from predicted V14 and V15 tokens."""
 
 from __future__ import annotations
 
@@ -255,7 +255,9 @@ def generation_pipeline(args):
     @cache
     def get():
         if args.variant not in VARIANTS:
-            raise ValueError(f"Unknown generation variant {args.variant!r}")
+            from train.v15_predict import MODES
+            if args.variant not in MODES:
+                raise ValueError(f"Unknown generation variant {args.variant!r}")
         return load_pipeline(args)
 
     return get
